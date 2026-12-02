@@ -371,7 +371,7 @@ export default function InventoryStart() {
     setIsDiffLoading(true);
     toast.info("正在拉取 WMS 实时库存，与今日 04:00 基准对比...");
     try {
-      const response = await fetch(`${GATEWAY_URL}/inventory/dynamic-diff`);
+      const response = await fetch(`${GATEWAY_URL}/api/inventory/dynamic-diff`);
       const result = await response.json();
       if (!response.ok || result.code !== 200) {
         throw new Error(result.message || `对比失败 (${response.status})`);
