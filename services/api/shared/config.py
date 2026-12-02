@@ -189,6 +189,7 @@ STACK_TYPE_TO_CODE = {
     "5*5": 2,
     "3*10": 3,
     "4*7+2": 4,
+    "5*2*3": 5,
 }
 
 # 垛型编码 → pile_id 映射（对应 pile_config.json）
@@ -198,6 +199,7 @@ STACK_TYPE_CODE_TO_PILE_ID = {
     2: 5,   # "5*5"   → pile_id=5
     3: 1,   # "3*10"  → pile_id=1
     4: 4,   # "4*7+2" → pile_id=4
+    5: 6,   # "5*2*3" → pile_id=6
     -1: 1,  # unknown → default
 }
 

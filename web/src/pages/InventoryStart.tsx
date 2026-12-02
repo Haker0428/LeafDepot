@@ -49,6 +49,9 @@ export default function InventoryStart() {
   const [binsData, setBinsData] = useState<BinItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  // 动态盘点：对比中标记 + 待勾选的差异库位（等表格刷新完再勾）
+  const [isDiffLoading, setIsDiffLoading] = useState<boolean>(false);
+  const [pendingDiffBins, setPendingDiffBins] = useState<string[] | null>(null);
 
   // 新增状态：选中的库位信息
   const [selectedBins, setSelectedBins] = useState<string[]>([]);
@@ -359,6 +362,70 @@ export default function InventoryStart() {
       setIsSyncing(false);
     }
   };
+
+  // 动态盘点：拉 WMS 实时库存与今日 04:00 基准对比，勾选全部差异库位。
+  // 只读不改：不触发数据同步（同步由操作员用「数据同步」按钮显式控制），
+  // 盘点的系统数量由后端在下发时按本地 bins_data.xlsx(最新同步数据)重读。
+  const handleDynamicDiff = async () => {
+    if (isDiffLoading) return;
+    setIsDiffLoading(true);
+    toast.info("正在拉取 WMS 实时库存，与今日 04:00 基准对比...");
+    try {
+      const response = await fetch(`${GATEWAY_URL}/inventory/dynamic-diff`);
+      const result = await response.json();
+      if (!response.ok || result.code !== 200) {
+        throw new Error(result.message || `对比失败 (${response.status})`);
+      }
+      const d = result.data ?? {};
+      const diffCount = (d.diffBins ?? []).length;
+      const newCount = (d.newBins ?? []).length ?? 0;
+      const removedCount = (d.removedBins ?? []).length ?? 0;
+      const changed = [
+        ...(d.diffBins ?? []).map((x: { bin: string }) => x.bin),
+        ...(d.newBins ?? []),
+        ...(d.removedBins ?? []),
+      ];
+      if (changed.length === 0) {
+        toast.success(
+          `对比完成：与基准（${d.baselineTime ?? "?"}）无差异，今日无需动态盘点`,
+        );
+        return;
+      }
+      setPendingDiffBins(changed);
+      toast.success(
+        `动态盘点：共 ${changed.length} 个差异库位（变动 ${diffCount}、` +
+          `新增 ${newCount}、消失 ${removedCount}），已勾选，请核对后创建任务`,
+      );
+      if (newCount > 0) {
+        toast.info(
+          "检测到新增库位：请先点「数据同步」刷新列表，再点一次「动态盘点」，新增库位才会出现在表格中",
+        );
+      }
+    } catch (error) {
+      toast.error(
+        `动态盘点对比失败: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      setIsDiffLoading(false);
+    }
+  };
+
+  // 表格数据就绪后，把待勾选的差异库位全部选中（按储位名称匹配，覆盖之前的勾选）
+  useEffect(() => {
+    if (pendingDiffBins === null || binsData.length === 0) return;
+    const changedSet = new Set(pendingDiffBins);
+    const ids = binsData
+      .filter((b) => changedSet.has(b.binDesc) || changedSet.has(b.binCode))
+      .map((b) => b.id);
+    setSelectedBins(ids);
+    setPendingDiffBins(null);
+    if (ids.length < pendingDiffBins.length) {
+      toast.info(
+        `注意：${pendingDiffBins.length - ids.length} 个差异库位不在当前库位列表中（可能已停用），未勾选`,
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingDiffBins, binsData]);
 
   // 处理返回按钮点击
   const handleBack = () => {
@@ -711,22 +778,40 @@ export default function InventoryStart() {
                   <i className="fa-solid fa-filter mr-2 text-green-600"></i>
                   库位选择
                 </span>
-                <button
-                  onClick={handleSyncWms}
-                  disabled={isSyncing || isLoading}
-                  title="手动从 WMS 同步库存数据（与每日凌晨定时同步相同）"
-                  className="text-sm font-medium bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white px-3 py-1.5 rounded-lg transition-all flex items-center"
-                >
-                  {isSyncing ? (
-                    <>
-                      <i className="fas fa-spinner fa-spin mr-1"></i> 同步中...
-                    </>
-                  ) : (
-                    <>
-                      <i className="fa-solid fa-rotate mr-1"></i> 数据同步
-                    </>
-                  )}
-                </button>
+                <span className="flex items-center gap-2">
+                  <button
+                    onClick={handleDynamicDiff}
+                    disabled={isDiffLoading || isLoading}
+                    title="拉取 WMS 实时库存与今日 04:00 基准对比，自动勾选全部有差异的库位（省局要求：当日有库位变动的必须盘点）"
+                    className="text-sm font-medium bg-green-600 hover:bg-green-700 disabled:bg-green-300 text-white px-3 py-1.5 rounded-lg transition-all flex items-center"
+                  >
+                    {isDiffLoading ? (
+                      <>
+                        <i className="fas fa-spinner fa-spin mr-1"></i> 对比中...
+                      </>
+                    ) : (
+                      <>
+                        <i className="fa-solid fa-code-compare mr-1"></i> 动态盘点
+                      </>
+                    )}
+                  </button>
+                  <button
+                    onClick={handleSyncWms}
+                    disabled={isSyncing || isLoading}
+                    title="手动从 WMS 同步库存数据（与每日凌晨定时同步相同）"
+                    className="text-sm font-medium bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white px-3 py-1.5 rounded-lg transition-all flex items-center"
+                  >
+                    {isSyncing ? (
+                      <>
+                        <i className="fas fa-spinner fa-spin mr-1"></i> 同步中...
+                      </>
+                    ) : (
+                      <>
+                        <i className="fa-solid fa-rotate mr-1"></i> 数据同步
+                      </>
+                    )}
+                  </button>
+                </span>
               </h3>
               <div className="flex flex-col flex-grow space-y-6">
                 {/* 仓库选择下拉框 */}

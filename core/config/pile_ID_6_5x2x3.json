@@ -1,0 +1,455 @@
+[
+  {
+    "pattern_id": "single_l_3",
+    "visible_count": 1,
+    "match": {
+      "width_ranges": [
+        [
+          0.25,
+          0.5441
+        ]
+      ],
+      "depth_ranges": [
+        [
+          9250,
+          12150
+        ]
+      ]
+    },
+    "result_ids": [
+      0
+    ]
+  },
+  {
+    "pattern_id": "single_l_2",
+    "visible_count": 1,
+    "match": {
+      "width_ranges": [
+        [
+          0.25,
+          0.5441
+        ]
+      ],
+      "depth_ranges": [
+        [
+          12150,
+          15050
+        ]
+      ]
+    },
+    "result_ids": [
+      1
+    ]
+  },
+  {
+    "pattern_id": "single_l_1",
+    "visible_count": 1,
+    "match": {
+      "width_ranges": [
+        [
+          0.25,
+          0.5441
+        ]
+      ],
+      "depth_ranges": [
+        [
+          15050,
+          17950
+        ]
+      ]
+    },
+    "result_ids": [
+      2
+    ]
+  },
+  {
+    "pattern_id": "double_l_6",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.4412,
+          0.5441
+        ],
+        [
+          0.4412,
+          0.5441
+        ]
+      ],
+      "depth_ranges": [
+        [
+          9250,
+          12150
+        ],
+        [
+          9250,
+          12150
+        ]
+      ]
+    },
+    "result_ids": [
+      0,
+      7
+    ]
+  },
+  {
+    "pattern_id": "double_l_5",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.4412,
+          0.5441
+        ],
+        [
+          0.352,
+          0.4412
+        ]
+      ],
+      "depth_ranges": [
+        [
+          9250,
+          12150
+        ],
+        [
+          12150,
+          15050
+        ]
+      ]
+    },
+    "result_ids": [
+      0,
+      6
+    ]
+  },
+  {
+    "pattern_id": "double_l_5_mir",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.338,
+          0.4412
+        ],
+        [
+          0.4412,
+          0.5441
+        ]
+      ],
+      "depth_ranges": [
+        [
+          12150,
+          15050
+        ],
+        [
+          9250,
+          12150
+        ]
+      ]
+    },
+    "result_ids": [
+      1,
+      7
+    ]
+  },
+  {
+    "pattern_id": "double_l_4t",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.4412,
+          0.5441
+        ],
+        [
+          0.305,
+          0.3676
+        ]
+      ],
+      "depth_ranges": [
+        [
+          9250,
+          12150
+        ],
+        [
+          15050,
+          17950
+        ]
+      ]
+    },
+    "result_ids": [
+      0,
+      5
+    ]
+  },
+  {
+    "pattern_id": "double_l_4t_mir",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.305,
+          0.3676
+        ],
+        [
+          0.4412,
+          0.5441
+        ]
+      ],
+      "depth_ranges": [
+        [
+          15050,
+          17950
+        ],
+        [
+          9250,
+          12150
+        ]
+      ]
+    },
+    "result_ids": [
+      2,
+      7
+    ]
+  },
+  {
+    "pattern_id": "double_l_4d",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.356,
+          0.4412
+        ],
+        [
+          0.356,
+          0.4412
+        ]
+      ],
+      "depth_ranges": [
+        [
+          12150,
+          15050
+        ],
+        [
+          12150,
+          15050
+        ]
+      ]
+    },
+    "result_ids": [
+      1,
+      6
+    ]
+  },
+  {
+    "pattern_id": "double_l_3t",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.4412,
+          0.5441
+        ],
+        [
+          0.25,
+          0.309
+        ]
+      ],
+      "depth_ranges": [
+        [
+          9250,
+          12150
+        ],
+        [
+          17950,
+          20850
+        ]
+      ]
+    },
+    "result_ids": [
+      0,
+      4
+    ]
+  },
+  {
+    "pattern_id": "double_l_3t_mir",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.25,
+          0.309
+        ],
+        [
+          0.4412,
+          0.5441
+        ]
+      ],
+      "depth_ranges": [
+        [
+          17950,
+          20850
+        ],
+        [
+          9250,
+          12150
+        ]
+      ]
+    },
+    "result_ids": [
+      3,
+      7
+    ]
+  },
+  {
+    "pattern_id": "double_l_3d",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.3676,
+          0.4412
+        ],
+        [
+          0.272,
+          0.3676
+        ]
+      ],
+      "depth_ranges": [
+        [
+          12150,
+          15050
+        ],
+        [
+          15050,
+          17950
+        ]
+      ]
+    },
+    "result_ids": [
+      1,
+      5
+    ]
+  },
+  {
+    "pattern_id": "double_l_3d_mir",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.272,
+          0.3676
+        ],
+        [
+          0.36,
+          0.4412
+        ]
+      ],
+      "depth_ranges": [
+        [
+          15050,
+          17950
+        ],
+        [
+          12150,
+          15050
+        ]
+      ]
+    },
+    "result_ids": [
+      2,
+      6
+    ]
+  },
+  {
+    "pattern_id": "double_l_2d",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.305,
+          0.3676
+        ],
+        [
+          0.305,
+          0.3676
+        ]
+      ],
+      "depth_ranges": [
+        [
+          15050,
+          17950
+        ],
+        [
+          15050,
+          17950
+        ]
+      ]
+    },
+    "result_ids": [
+      2,
+      5
+    ]
+  },
+  {
+    "pattern_id": "double_l_2t",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.3676,
+          0.4412
+        ],
+        [
+          0.25,
+          0.309
+        ]
+      ],
+      "depth_ranges": [
+        [
+          12150,
+          15050
+        ],
+        [
+          17950,
+          20850
+        ]
+      ]
+    },
+    "result_ids": [
+      1,
+      4
+    ]
+  },
+  {
+    "pattern_id": "double_l_2t_mir",
+    "visible_count": 2,
+    "match": {
+      "width_ranges": [
+        [
+          0.25,
+          0.309
+        ],
+        [
+          0.3676,
+          0.4412
+        ]
+      ],
+      "depth_ranges": [
+        [
+          17950,
+          20850
+        ],
+        [
+          12150,
+          15050
+        ]
+      ]
+    },
+    "result_ids": [
+      3,
+      6
+    ]
+  }
+]

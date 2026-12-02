@@ -89,11 +89,12 @@ FETCH_MAX=2
 FETCH_RETRY_SLEEP=60
 FETCH_RC=1
 FETCH_DESC="失败(保留旧数据)"
+# --baseline: 同步成功后写当日 WMS 原始快照 bins_baseline_raw.json，供动态盘点对比
 log "----- 步骤 1/2: 拉取 WMS 库存 (最多尝试 $FETCH_MAX 次) -----"
 for i in $(seq 1 "$FETCH_MAX"); do
     _t0=$(date +%s)
     log "WMS 同步第 $i/$FETCH_MAX 次尝试开始..."
-    if runuser -u "$RUN_USER" -- "$PYTHON_BIN" "$FETCH_SCRIPT" --once; then
+    if runuser -u "$RUN_USER" -- "$PYTHON_BIN" "$FETCH_SCRIPT" --once --baseline; then
         FETCH_RC=0
         FETCH_DESC="成功"
         ok "WMS 同步成功 (耗时 $(( $(date +%s) - _t0 ))s)"

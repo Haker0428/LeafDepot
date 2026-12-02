@@ -140,6 +140,158 @@ _START_DEDUP: Dict[Tuple[str, Tuple[str, ...]], Tuple[float, Dict[str, Any]]] = 
 _START_DEDUP_SECONDS = 120
 
 
+def _refresh_items_from_local_bins(inventory_items: list) -> Tuple[list, int]:
+    """下发时用本地 bins_data.xlsx（= 最新一次同步的数据）刷新系统数量/品规。
+
+    差异库位的"筛谁"用 04:00 基准(dynamic-diff)，但盘点差异核对的系统数量
+    必须以最新同步数据为准——前端表格快照可能滞后(创建任务晚于最后一次同步)，
+    这里按储位名称重读一遍。读取失败沿用前端传值，不阻断下发。
+    """
+    try:
+        from openpyxl import load_workbook
+        bins_path = project_root / "services" / "sim" / "lms" / "bins_data.xlsx"
+        if not bins_path.exists():
+            return inventory_items, 0
+        wb = load_workbook(bins_path, read_only=True)
+        ws = wb.active
+        headers = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+        idx = {h: i for i, h in enumerate(headers)}
+        if "储位名称" not in idx:
+            wb.close()
+            return inventory_items, 0
+        q_i, n_i = idx.get("数量(万支)"), idx.get("品规名称")
+        by_bin = {}
+        for row in ws.iter_rows(min_row=2, values_only=True):
+            if not any(row):
+                continue
+            name = row[idx["储位名称"]]
+            if name:
+                by_bin[str(name)] = row
+        wb.close()
+        hit = 0
+        for it in inventory_items:
+            row = by_bin.get(str(it.get("locationName", "")))
+            if row is None:
+                continue
+            if q_i is not None:
+                try:
+                    it["systemQuantity"] = int(float(row[q_i] or 0))
+                except (TypeError, ValueError):
+                    pass
+            if n_i is not None and row[n_i]:
+                it["productName"] = str(row[n_i])
+            hit += 1
+        return inventory_items, hit
+    except Exception as e:
+        logger.warning(f"[下发校准] 系统数量重读失败(沿用前端值): {e}")
+        return inventory_items, 0
+
+
+@router.get("/dynamic-diff")
+async def get_dynamic_diff():
+    """动态盘点：对比当日 04:00 WMS 基准快照与 WMS 实时库存，返回有差异的库位。
+
+    背景（省局要求当日有库位变动的必须盘点）：原"对比上一工作日最终数据、
+    按净变化筛选"的口径，对同品规不同批次当日进出数量相抵的库位净变化为零，
+    造成漏盘。改为：每日 04:00 定时任务在刷新 bins_data.xlsx 的同时落一份
+    WMS 原始快照(bins_baseline_raw.json，见 fetch_wms_stock.py --baseline)，
+    本接口现场再拉一次 WMS 数据，与基准逐储位全字段对比——数量/品规/状态/
+    批次等任何字段变动、新增、消失的储位都算"当日有变动"。
+
+    注意：本接口只读不改，不覆盖 bins_data.xlsx（基准不受白天手动同步影响，
+    手动 /sync-wms 不写基准）。
+    """
+    baseline_file = project_root / "services" / "sim" / "lms" / "bins_baseline_raw.json"
+    if not baseline_file.exists():
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={
+                "code": 404,
+                "message": "缺少当日基准数据（bins_baseline_raw.json 不存在）。"
+                           "需部署新版后由每日 04:00 定时任务生成，首次使用请手动执行一次 "
+                           "daily_task.sh 或等次日凌晨自动生成。",
+                "data": None,
+            },
+        )
+    try:
+        baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"code": 500, "message": f"基准快照读取失败: {e}", "data": None},
+        )
+    base_items = baseline.get("items", [])
+    if not base_items:
+        return JSONResponse(
+            status_code=500,
+            content={"code": 500, "message": "基准快照为空，无法对比", "data": None},
+        )
+
+    # 现场再拉一次 WMS 实时数据（HTTP 30s 超时；挪线程池，避免阻塞事件循环）
+    try:
+        from services.sim.lms.fetch_wms_stock import fetch_wms_stock as _fetch_wms
+        fresh_items = await asyncio.to_thread(_fetch_wms)
+    except Exception as e:
+        msg = f"WMS 实时数据拉取失败: {e}"
+        if IS_SIM:
+            msg += "（当前为模拟模式，本功能仅支持真实模式）"
+        return JSONResponse(
+            status_code=502, content={"code": 502, "message": msg, "data": None}
+        )
+    if not fresh_items:
+        return JSONResponse(
+            status_code=502, content={"code": 502, "message": "WMS 返回空数据，无法对比", "data": None}
+        )
+
+    # 字段对比口径：WMS item 全字段，但剔除名字含 time/date 的易变字段，
+    # 避免时间戳类字段导致所有储位都被判为有差异
+    def _item_fields(item: dict) -> dict:
+        return {
+            k: "" if v is None else str(v)
+            for k, v in item.items()
+            if "time" not in k.lower() and "date" not in k.lower()
+        }
+
+    base_map = {str(it.get("binName", "")): _item_fields(it) for it in base_items}
+    fresh_map = {str(it.get("binName", "")): _item_fields(it) for it in fresh_items}
+
+    diff_bins, new_bins, removed_bins = [], [], []
+    for b in sorted(set(base_map) | set(fresh_map)):
+        if b not in fresh_map:
+            removed_bins.append(b)
+            continue
+        if b not in base_map:
+            new_bins.append(b)
+            continue
+        old_f, new_f = base_map[b], fresh_map[b]
+        changes = [
+            {"field": k, "old": old_f.get(k, ""), "new": new_f.get(k, "")}
+            for k in sorted(set(old_f) | set(new_f))
+            if old_f.get(k, "") != new_f.get(k, "")
+        ]
+        if changes:
+            diff_bins.append({"bin": b, "changes": changes})
+
+    total = len(diff_bins) + len(new_bins) + len(removed_bins)
+    logger.info(
+        f"[动态盘点] 基准 {baseline.get('fetchedAt', '?')} 共{len(base_items)}位, "
+        f"实时{len(fresh_items)}位 → 变动{len(diff_bins)} 新增{len(new_bins)} 消失{len(removed_bins)}"
+    )
+    return {
+        "code": 200,
+        "message": "ok",
+        "data": {
+            "baselineTime": baseline.get("fetchedAt", ""),
+            "baselineCount": len(base_items),
+            "freshCount": len(fresh_items),
+            "diffBins": diff_bins,
+            "newBins": new_bins,
+            "removedBins": removed_bins,
+            "totalChanged": total,
+        },
+    }
+
+
 @router.post("/start-inventory")
 async def start_inventory(request: Request, background_tasks: BackgroundTasks):
     """启动盘点任务，接收任务编号和储位名称列表"""
@@ -187,6 +339,13 @@ async def start_inventory(request: Request, background_tasks: BackgroundTasks):
                 inventory_task_bins.pop(task_no, None)
 
         # 保存原始盘点项信息（使用存储键）
+        # (2026-11-28) 下发时按本地 bins_data.xlsx(最新同步数据)重读系统数量/品规,
+        # 避免前端表格快照滞后导致差异核对用旧系统值
+        inventory_items, _refreshed = _refresh_items_from_local_bins(inventory_items)
+        if inventory_items:
+            logger.info(
+                f"[下发校准] 系统数量按最新同步数据重读: {_refreshed}/{len(inventory_items)} 条命中"
+            )
         if storage_key not in inventory_task_details:
             inventory_task_details[storage_key] = {}
         inventory_task_details[storage_key]["inventoryItems"] = inventory_items
@@ -818,6 +977,73 @@ async def get_recognition_result(taskNo: str, binLocation: str):
         )
 
 
+def _backfill_results_from_server(task_no: str, inventory_results: list) -> int:
+    """确认保存时补齐客户端行缺失的系统数据(specName/systemQuantity)。
+
+    (2026-12-03) HS2026120206 事故: A电脑下发、B电脑确认——任务清单(localStorage 的
+    currentTaskManifest)只存在下发电脑的浏览器里, B电脑组装的结果行只有实际侧数据,
+    /save-results 全量重建Excel把 品规名称/库存数量 全洗成 None/0。
+    系统侧数据一律以服务端为准: 先用下发时存的 inventoryItems(已经下发校准),
+    缺的再读 bins_data 兜底。返回补齐的行数。
+    """
+    if not inventory_results:
+        return 0
+    items_by_bin = {}
+    for it in (inventory_task_details.get(task_no) or {}).get("inventoryItems", []) or []:
+        loc = str(it.get("locationName", "")).strip()
+        if loc:
+            items_by_bin[loc] = it
+
+    bins_by_name = {}
+    try:
+        from openpyxl import load_workbook
+        bins_path = project_root / "services" / "sim" / "lms" / "bins_data.xlsx"
+        if bins_path.exists():
+            wb = load_workbook(bins_path, read_only=True)
+            ws = wb.active
+            headers = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+            idx = {h: i for i, h in enumerate(headers)}
+            if "储位名称" in idx:
+                qi, pi = idx.get("数量(万支)"), idx.get("品规名称")
+                for row in ws.iter_rows(min_row=2, values_only=True):
+                    if not any(row):
+                        continue
+                    name = row[idx["储位名称"]]
+                    if name:
+                        bins_by_name[str(name).strip()] = (
+                            row[qi] if qi is not None else None,
+                            row[pi] if pi is not None else None,
+                        )
+            wb.close()
+    except Exception as e:
+        logger.warning(f"[确认保存] bins_data 兜底读取失败: {e}")
+
+    fixed = 0
+    for r in inventory_results:
+        has_spec = bool(r.get("specName") or r.get("productName"))
+        has_qty = r.get("systemQuantity") is not None
+        if has_spec and has_qty:
+            continue
+        loc = str(r.get("binLocation", "")).strip()
+        item = items_by_bin.get(loc) or {}
+        bqty, bspec = bins_by_name.get(loc, (None, None))
+        if not has_spec:
+            spec = item.get("productName") or bspec
+            if spec:
+                r["specName"] = str(spec)
+        if not has_qty:
+            qty = item.get("systemQuantity")
+            if qty is None:
+                qty = bqty
+            if qty is not None:
+                r["systemQuantity"] = qty
+        fixed += 1
+    if fixed:
+        logger.info(f"[确认保存] {task_no}: {fixed}/{len(inventory_results)} 行系统数据由服务端补齐 "
+                    f"(inventoryItems={len(items_by_bin)}, bins_data={len(bins_by_name)})")
+    return fixed
+
+
 @router.post("/save-results")
 async def save_inventory_results(request: Request):
     """保存盘点结果并生成Excel文件"""
@@ -831,6 +1057,9 @@ async def save_inventory_results(request: Request):
 
         if not inventory_results:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="盘点结果不能为空")
+
+        # (2026-12-03) 系统侧数据不信任客户端: 换电脑确认/清单丢失时补齐, 防止空数据洗掉Excel系统列
+        _backfill_results_from_server(task_no, inventory_results)
 
         logger.info(f"保存盘点结果: {task_no}, 共 {len(inventory_results)} 个储位")
 

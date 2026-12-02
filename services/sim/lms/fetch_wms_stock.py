@@ -32,6 +32,9 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 WMS_URL = "http://10.16.82.150:8082/web/api/wh/reqWmsStock"
 BINS_DATA_FILE = SCRIPT_DIR / "bins_data.xlsx"
 TEMP_FILE = SCRIPT_DIR / "bins_data_temp.xlsx"
+# 当日基准快照（WMS 原始 items）：仅每日 04:00 定时任务(--baseline)写入，
+# 手动同步(/sync-wms)不写——白天手动同步不能覆盖基准，否则 4 点以来的变动会被抹掉
+BASELINE_FILE = SCRIPT_DIR / "bins_baseline_raw.json"
 
 BINS_COLUMNS = [
     "仓库编码",
@@ -198,8 +201,34 @@ def save_to_xlsx(data: list) -> tuple:
     return len(data), changed
 
 
-def sync_job() -> bool:
-    """执行一次 WMS 同步。返回 True=成功或模拟模式跳过，False=失败。"""
+def save_baseline_raw(data: list) -> bool:
+    """把 WMS 原始 items 原子写入基准快照（供动态盘点对比用）"""
+    import os
+    payload = {
+        "fetchedAt": datetime.now().isoformat(timespec="seconds"),
+        "source": WMS_URL,
+        "itemCount": len(data),
+        "items": data,
+    }
+    tmp = SCRIPT_DIR / "bins_baseline_raw.json.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, BASELINE_FILE)
+        log(f"基准快照已写入: {BASELINE_FILE} ({len(data)} 条)")
+        return True
+    except Exception as e:
+        log(f"[WARN] 基准快照写入失败: {e}")
+        if tmp.exists():
+            tmp.unlink()
+        return False
+
+
+def sync_job(save_baseline: bool = False) -> bool:
+    """执行一次 WMS 同步。返回 True=成功或模拟模式跳过，False=失败。
+
+    save_baseline=True 时（仅每日 04:00 定时任务），成功后再写一份 WMS 原始
+    数据快照 bins_baseline_raw.json，作为动态盘点的当日对比基准。
+    """
     is_sim = get_is_sim()
 
     if is_sim:
@@ -215,6 +244,8 @@ def sync_job() -> bool:
         count, changed = save_to_xlsx(data)
         changed_str = "发生变化" if changed else "无变化"
         log(f"同步完成：获取 {count} 条，状态为 {changed_str}")
+        if save_baseline:
+            save_baseline_raw(data)
         log(f"同步时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         return True
     except requests.exceptions.ConnectionError:
@@ -228,4 +259,6 @@ def sync_job() -> bool:
 
 if __name__ == "__main__":
     # 常驻调度模式已移除：只做单次同步（--once 参数保留兼容，行为相同）
-    sys.exit(0 if sync_job() else 1)
+    # --baseline: 同步成功后额外写当日基准快照（仅每日 04:00 定时任务使用）
+    save_baseline = "--baseline" in sys.argv
+    sys.exit(0 if sync_job(save_baseline=save_baseline) else 1)

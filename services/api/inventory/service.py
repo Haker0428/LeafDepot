@@ -136,16 +136,28 @@ def sort_bins_by_path(bin_locations: List[str]) -> List[str]:
     """
     按物理路径对 bin 列表排序，使机器人行走路径最优。
 
-    (2026-11-10) 行优先扫描: 储位第三段视为"行"，优先走完同一行再换行；
-    行内按第二段"列"扫描，贪心最近邻自动蛇形折返（本行升序则下行降序）。
-    第一段(巷道)保持最高代价 ×1000，跨巷道仍最后考虑。
+    (2026-11-28) 走廊 DP 寻路: 按 warehouse_topo.py 的厂区拓扑
+    (V1~V5 纵向走廊 + H1/H2 横向走廊)分组扫向寻优，替代原加权贪心——
+    原公式 |Δ垛号|×1000 假设"垛号相邻=物理相邻"，与真实布局脱钩
+    (2和3背靠背分属V1/V2、9和10分属底/中段)，全库实测多走 ~86% 里程。
+    旧贪心保留为异常回退。
+    """
+    from services.api.inventory import warehouse_topo
+    try:
+        ordered, plan = warehouse_topo.sort_bins(bin_locations)
+        logger.info(f"[寻路排序] {plan}")
+        return ordered
+    except Exception as e:
+        logger.error(f"[寻路排序] 走廊DP异常, 回退旧加权贪心: {e}", exc_info=True)
+        return _legacy_greedy_sort(bin_locations)
 
-    距离公式：|Δ第一段|×1000 + |Δ第三段(行)|×10 + |Δ第二段(列)|×1
-    示例（20排 3×3）: 20-01-01→20-02-01→20-03-01→20-03-02
-                      →20-02-02→20-01-02→20-01-03→20-02-03→20-03-03
+
+def _legacy_greedy_sort(bin_locations: List[str]) -> List[str]:
+    """旧版加权贪心(仅作 warehouse_topo 异常时的回退)。
+
+    距离公式：|Δ第一段(垛号)|×1000 + |Δ第三段(深度)|×10 + |Δ第二段(列)|×1
     """
     def parse_bin(bin_code: str) -> tuple:
-        """解析 bin_code "xx-xx-xx" → (巷道, 列, 行)，解析失败返回 None"""
         try:
             parts = bin_code.strip().split("-")
             if len(parts) != 3:
@@ -155,12 +167,10 @@ def sort_bins_by_path(bin_locations: List[str]) -> List[str]:
             return None
 
     def weighted_distance(from_pos: tuple, to_pos: tuple) -> int:
-        """加权距离：巷道(第一段)×1000 + 行(第三段)×10 + 列(第二段)×1"""
         return abs(from_pos[0] - to_pos[0]) * 1000 + \
                abs(from_pos[2] - to_pos[2]) * 10 + \
                abs(from_pos[1] - to_pos[1])
 
-    # 解析并过滤无效 bin
     parsed = []
     for b in bin_locations:
         pos = parse_bin(b)
@@ -168,19 +178,14 @@ def sort_bins_by_path(bin_locations: List[str]) -> List[str]:
             logger.warning(f"无法解析 bin 代码: {b}，跳过")
             continue
         parsed.append((b, pos))
-
     if not parsed:
-        return bin_locations  # 原样返回
+        return bin_locations
 
-    # 贪心最近邻：全程使用加权距离，不做 row 分组
     sorted_result: List[str] = []
     remaining = list(parsed)
-
-    # 起点：选 巷道(第一段) 最小的 bin（同巷道内行、列依次为次序）；整体仍为贪心最近邻
     remaining.sort(key=lambda x: (x[1][0], x[1][2], x[1][1]))
     current_code, current_pos = remaining.pop(0)
     sorted_result.append(current_code)
-
     while remaining:
         best_idx = 0
         best_dist = weighted_distance(current_pos, remaining[0][1])
@@ -191,7 +196,6 @@ def sort_bins_by_path(bin_locations: List[str]) -> List[str]:
                 best_idx = i
         current_code, current_pos = remaining.pop(best_idx)
         sorted_result.append(current_code)
-
     return sorted_result
 
 

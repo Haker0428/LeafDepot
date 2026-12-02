@@ -14,8 +14,10 @@ def _adaptive_gap_threshold(avg_h: float, gap_ratio: float, total_box_count: int
     根据 YOLO 识别出的箱子总数和垛型自适应调整 gap 阈值。
 
     - 总箱子数 < 3（≤2箱）：阈值 2.0×平均箱高 —— 两个箱无论在哪两层都必然聚为同一层。
-    - 宽垛型 5*6/5*8 且箱数 ≤ 4，或 4*7+2 且箱数 ≤ 5：阈值 0.85×平均箱高 ——
+    - 4*7+2 且箱数 ≤ 5，或 3*10 且箱数 ≤ 4：阈值 0.85×平均箱高 ——
       箱数偏少（部分遮挡/顶层残缺）时同层箱中心距偏大，放宽判定避免误分层。
+      (宽垛 5*5/5*6/5*8 少箱工况已不走阈值, 见 _group_centers_by_layer 的
+      箱数约束聚类, 2026-11-25)
     - 其余情况：gap_ratio（默认 0.5×平均箱高）。
       (2026-11-18) 0.6→0.5: 后排更高一层的箱顶细条(可见高 0~1/3 正常箱高)与前排
       顶层箱的中心距被压到 0.4~0.6h，0.6 时细条并进顶层(如顶层误读4箱)。
@@ -24,13 +26,57 @@ def _adaptive_gap_threshold(avg_h: float, gap_ratio: float, total_box_count: int
     """
     if total_box_count < 3:
         return avg_h * 2.0
-    if pile_name in ("5*6", "5*8") and total_box_count <= 4:
-        return avg_h * 0.85
     if pile_name == "4*7+2" and total_box_count <= 5:
         return avg_h * 0.85
     if pile_name == "3*10" and total_box_count <= 4:
         return avg_h * 0.85
     return avg_h * gap_ratio
+
+
+def _group_centers_by_layer(centers: list, avg_h: float, gap_ratio: float,
+                            pile_name: str = "") -> list:
+    """按 y 中心把 (yc, h, box) 序列分组为层。
+
+    宽垛(5*5/5*6/5*8/5*2*3)走"箱数约束聚类"(2026-11-25, 2026-11-29扩展到全部箱数):
+    每层可见最多2只箱 → 层数上限 = ceil(n/2), 即 少于3箱→1层, 少于5箱→2层,
+    少于7箱→3层, 以此类推; 层界只在 gap≥0.8h 的间隙里取最大的若干刀(≤上限-1)。
+      - 后排露头窄条与前排宽箱同层 gap 可达0.96h, 全局阈值要么并不掉要么误并
+        真实层界(实测层界0.94~1.01h, 与同层0.96h 无分隔带)；
+      - "只切最大间隙"保证窄条+前排聚为同层([1,1,2]→[2,2]);
+      - "gap≥0.8h 才可切"保证单层3箱([3], 同层gap≤0.62h)不被强拆;
+      - 奇数箱([1,2] vs [3])靠该门槛区分, 纯箱数映射区分不了。
+    其余情况走原阈值聚类(含 ≤2箱 2.0、4*7+2/3*10 少箱 0.85、默认 gap_ratio)。
+    """
+    n = len(centers)
+    if n < 3:
+        return [list(centers)]
+    if pile_name in ("5*5", "5*6", "5*8", "5*2*3"):
+        gaps = [centers[i + 1][0] - centers[i][0] for i in range(n - 1)]
+        max_cuts = max(0, (n + 1) // 2 - 1)   # n=3,4→1刀; 5,6→2刀; 7,8→3刀...
+        # 门槛按箱数分档(实测): ≤4箱时同层间隙可达0.96h(后排窄条)需高门槛防误切;
+        # ≥5箱时层内间隙≤0.05h而顶层层界可低至0.70h, 用0.5h门槛
+        gate = (0.8 if n <= 4 else 0.5) * avg_h
+        cand = sorted((g, i) for i, g in enumerate(gaps) if g >= gate)
+        cuts = sorted(i for _, i in cand[-max_cuts:]) if max_cuts else []
+        if not cuts:
+            return [list(centers)]
+        layers, prev = [], 0
+        for i in cuts:
+            layers.append(centers[prev:i + 1])
+            prev = i + 1
+        layers.append(centers[prev:])
+        return layers
+    # 默认: 原阈值聚类
+    threshold = _adaptive_gap_threshold(avg_h, gap_ratio, n, pile_name)
+    layers, current = [], [centers[0]]
+    for i in range(1, n):
+        if centers[i][0] - centers[i - 1][0] > threshold:
+            layers.append(current)
+            current = [centers[i]]
+        else:
+            current.append(centers[i])
+    layers.append(current)
+    return layers
 
 
 def cluster_layers(boxes: List[Dict], pile_roi: Dict[str, float], gap_ratio: float = 0.5,
@@ -50,16 +96,7 @@ def cluster_layers(boxes: List[Dict], pile_roi: Dict[str, float], gap_ratio: flo
 
     avg_h = np.median([c[1] for c in centers])
 
-    layers, current = [], [centers[0]]
-    for i in range(1, len(centers)):
-        threshold = _adaptive_gap_threshold(avg_h, gap_ratio, len(centers), pile_name)
-        gap = centers[i][0] - centers[i-1][0]
-        if gap > threshold:
-            layers.append(current)
-            current = [centers[i]]
-        else:
-            current.append(centers[i])
-    layers.append(current)
+    layers = _group_centers_by_layer(centers, avg_h, gap_ratio, pile_name)
 
     layer_info = []
     for idx, layer in enumerate(layers, start=1):
@@ -99,16 +136,7 @@ def cluster_layers_with_roi(
 
     avg_h = np.median([c[1] for c in centers])
 
-    layers, current = [], [centers[0]]
-    for i in range(1, len(centers)):
-        threshold = _adaptive_gap_threshold(avg_h, gap_ratio, len(centers), pile_name)
-        gap = centers[i][0] - centers[i-1][0]
-        if gap > threshold:
-            layers.append(current)
-            current = [centers[i]]
-        else:
-            current.append(centers[i])
-    layers.append(current)
+    layers = _group_centers_by_layer(centers, avg_h, gap_ratio, pile_name)
 
     layer_info = []
     for idx, layer in enumerate(layers, start=1):
@@ -158,16 +186,7 @@ def cluster_layers_with_box_roi(
     avg_h = np.median([c[1] for c in centers])
 
     # 聚类逻辑
-    layers, current = [], [centers[0]]
-    for i in range(1, len(centers)):
-        threshold = _adaptive_gap_threshold(avg_h, gap_ratio, len(centers), pile_name)
-        gap = centers[i][0] - centers[i-1][0]
-        if gap > threshold:
-            layers.append(current)
-            current = [centers[i]]
-        else:
-            current.append(centers[i])
-    layers.append(current)
+    layers = _group_centers_by_layer(centers, avg_h, gap_ratio, pile_name)
 
     # 输出层结构
     layer_info = []
