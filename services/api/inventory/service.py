@@ -1986,11 +1986,14 @@ async def execute_inventory_workflow(task_no: str, bin_locations: List[str], is_
             try:
                 user_info = _inventory_task_details.get(task_no, {}).get("userInfo", {})
                 operator_name = user_info.get("userName", "")
+                _ts = _inventory_tasks.get(task_no)
                 df = build_excel_data(
                     task_no=task_no,
                     inventory_results=inventory_results,
                     operator_name=operator_name,
                     is_valid=False,
+                    task_start=str(getattr(_ts, "start_time", "") or ""),
+                    task_end=str(getattr(_ts, "end_time", "") or ""),
                 )
                 write_excel(task_no, df)
                 logger.info(f"自动保存盘点结果（无效）: {task_no}")

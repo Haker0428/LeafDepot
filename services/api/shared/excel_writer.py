@@ -14,6 +14,8 @@ def build_excel_data(
     manual_calibrated: Set[str] | None = None,
     calibration_records: Dict[str, Dict[str, Any]] | None = None,
     is_valid: bool = True,
+    task_start: str = "",
+    task_end: str = "",
 ) -> pd.DataFrame:
     """
     从盘点结果构建 DataFrame（用于写入 Excel）。
@@ -25,6 +27,9 @@ def build_excel_data(
         calibration_records = {}
 
     dispatch_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # (2026-12-05 客户需求) 盘库起止时间: 缺省回退到保存时刻
+    start_time = task_start or dispatch_time
+    end_time = task_end or dispatch_time
     valid_status = "有效" if is_valid else "无效"
     excel_data = []
 
@@ -56,6 +61,8 @@ def build_excel_data(
             "任务编号": task_no,
             "序号": i,
             "下发时间": dispatch_time,
+            "开始时间": start_time,
+            "结束时间": end_time,
             "操作员": operator_name,
             "品规名称": result.get("specName", ""),
             "储位名称": bin_loc,

@@ -7,6 +7,8 @@ import { addOperationLog } from "../lib/operationLog";
 
 // 历史任务类型定义
 interface HistoryTask {
+  startTime?: string;
+  endTime?: string;
   taskId: string;
   taskDate: Date;
   fileName: string;
@@ -204,6 +206,8 @@ export default function History() {
           )
           .map((task: any) => ({
             taskId: task.taskId,
+            startTime: task.startTime || "",
+            endTime: task.endTime || "",
             taskDate: task.taskDate
               ? new Date(task.taskDate)
               : parseTaskDate(task.taskId) || new Date(),
@@ -295,6 +299,12 @@ export default function History() {
 
   // 处理文件上传（模拟读取本地文件）
   // 格式化日期显示
+  const formatTime = (v: string | Date): string => {
+    const d = typeof v === "string" ? new Date(v) : v;
+    return isNaN(d.getTime())
+      ? String(v)
+      : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
   const formatDate = (date: Date): string => {
     return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
   };
@@ -810,6 +820,12 @@ export default function History() {
                         <p className="text-sm text-gray-500 mt-1">
                           <i className="fa-solid fa-calendar mr-1"></i>
                           {formatDate(task.taskDate)}
+                          {task.startTime && task.endTime && (
+                            <span className="ml-2 text-xs text-gray-400">
+                              <i className="fa-regular fa-clock mr-1"></i>
+                              {formatTime(task.startTime)} ~ {formatTime(task.endTime)}
+                            </span>
+                          )}
                           {task.operator && (
                             <>
                               <span className="mx-1">|</span>

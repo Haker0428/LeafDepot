@@ -161,6 +161,17 @@ def _rebuild_task_index(history_dir: Path) -> Dict[str, Dict]:
                 val = ws.cell(row=2, column=col).value
                 if val:
                     dispatch_time = val.isoformat() if isinstance(val, datetime) else None
+            # 解析盘库起止时间(2026-12-05 新增列, 旧文件无此列)
+            task_start_time = task_end_time = None
+            for _cn, _vn in (("开始时间", "start"), ("结束时间", "end")):
+                if _cn in headers:
+                    _v = ws.cell(row=2, column=headers.index(_cn) + 1).value
+                    _s = _v.isoformat() if isinstance(_v, datetime) else (str(_v) if _v else None)
+                    if _s:
+                        if _vn == "start":
+                            task_start_time = _s
+                        else:
+                            task_end_time = _s
             if dispatch_time is None:
                 dt = parse_task_date_from_filename(task_id)
                 if dt:
@@ -190,6 +201,10 @@ def _rebuild_task_index(history_dir: Path) -> Dict[str, Dict]:
             index[task_id] = {
                 "taskId": task_id,
                 "taskDate": dispatch_time,
+        "startTime": task_start_time,
+        "endTime": task_end_time,
+                "startTime": task_start_time,
+                "endTime": task_end_time,
                 "fileName": xlsx_file.name,
                 "filePath": str(xlsx_file.relative_to(OUTPUT_ROOT)),
                 "operator": task_operator,
@@ -231,6 +246,16 @@ def _get_task_meta(task_id: str) -> Optional[Dict]:
             val = ws.cell(row=2, column=col).value
             if val:
                 dispatch_time = val.isoformat() if isinstance(val, datetime) else None
+        task_start_time = task_end_time = None
+        for _cn, _vn in (("开始时间", "start"), ("结束时间", "end")):
+            if _cn in headers:
+                _v = ws.cell(row=2, column=headers.index(_cn) + 1).value
+                _s = _v.isoformat() if isinstance(_v, datetime) else (str(_v) if _v else None)
+                if _s:
+                    if _vn == "start":
+                        task_start_time = _s
+                    else:
+                        task_end_time = _s
         if dispatch_time is None:
             dt = parse_task_date_from_filename(task_id)
             if dt:
@@ -256,6 +281,8 @@ def _get_task_meta(task_id: str) -> Optional[Dict]:
     meta = {
         "taskId": task_id,
         "taskDate": dispatch_time,
+        "startTime": task_start_time,
+        "endTime": task_end_time,
         "fileName": xlsx_file.name,
         "filePath": str(xlsx_file.relative_to(OUTPUT_ROOT)),
         "operator": task_operator,

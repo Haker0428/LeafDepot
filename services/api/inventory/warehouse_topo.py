@@ -96,7 +96,10 @@ def sort_bins(bin_locations: List[str]) -> Tuple[List[str], str]:
     无法解析的 bin 追加在末尾(保持原顺序); 未落进任何已知垛号的 bin
     (垛号>27 等)同样追加末尾, 由调用方日志提示。
     """
-    cor_cells: Dict[int, Dict[float, List[str]]] = {}
+    # 走廊 → {垛号 → {y → bins}}: 走廊内两垛分开, 服务完一垛再换另一垛
+    # (2026-12-03 客户反馈: 两垛按y混排导致左右交替服务, 车频繁掉头,
+    #  路径虽短时间反而长; 改为同垛连续服务+换垛反向扫, 每走廊只掉一次头)
+    cor_cells: Dict[int, Dict[int, Dict[float, List[str]]]] = {}
     tail: List[str] = []
     for b in bin_locations:
         parsed = parse_bin(b)
@@ -110,7 +113,7 @@ def sort_bins(bin_locations: List[str]) -> Tuple[List[str], str]:
             tail.append(b)
             continue
         x, y, ci = serving_point(a, c)
-        cor_cells.setdefault(ci, {}).setdefault(y, []).append(b)
+        cor_cells.setdefault(ci, {}).setdefault(a, {}).setdefault(y, []).append(b)
 
     if not cor_cells:
         return list(bin_locations), "无可解析储位, 原序返回"
@@ -120,10 +123,13 @@ def sort_bins(bin_locations: List[str]) -> Tuple[List[str], str]:
         entry = hi if end == "lo" else lo
         return _travel(cur, (V_X[ci], entry)) + (hi - lo), (V_X[ci], lo if end == "lo" else hi)
 
+    def cor_ys(ci):
+        return [y for blk in cor_cells[ci].values() for y in blk]
+
     def cost_for_order(cors):
         states = {}
         for ci in cors:
-            ys = list(cor_cells[ci])
+            ys = cor_ys(ci)
             nxt = {}
             for end in ("lo", "hi"):
                 cands = []
@@ -138,29 +144,55 @@ def sort_bins(bin_locations: List[str]) -> Tuple[List[str], str]:
             states = nxt
         return min(states.values(), key=lambda t: t[0])
 
-    # 走廊顺序三候选: V1→V5 / V5→V1 / 真距离贪心
+    # (2026-12-04 客户实测反馈) 走廊内改固定模式: 从H2进/H2出, 段序 底→中→顶,
+    # 段内垛蛇形且终点锚定近H2端(底段收大号/中段收大号/顶段收小号)——
+    # 消除"进走廊空跑到远端+出走廊空跑回横路"两趟浪费(实测20多秒);
+    # 成对垛即为客户规则: 顶段奇数垛小→大/偶数大→小, 底段奇数大→小/偶数小→大;
+    # 孤垛自动反向收在出口端。不同排/层之间不做连续性关联(换向必下叉)。
+    def cor_span(ci):
+        ys = cor_ys(ci)
+        return max(ys) - min(ys)
+
+    H2Y = H_Y[0]
+    def order_cost(order):
+        cur_x, total = START[0], 0.0
+        for ci in order:
+            total += abs(cur_x - V_X[ci]) + cor_span(ci) + 10.0  # 10=段间跳转开销
+            cur_x = V_X[ci]
+        return total
+
     cors = sorted(cor_cells)
-    greedy_order, cur, left = [], START, set(cors)
+    greedy_order, cur_x, left = [], START[0], set(cors)
     while left:
-        ci = min(left, key=lambda k: min(_travel(cur, (V_X[k], min(cor_cells[k]))),
-                                         _travel(cur, (V_X[k], max(cor_cells[k])))))
+        ci = min(left, key=lambda k: abs(cur_x - V_X[k]) + cor_span(k))
         greedy_order.append(ci)
         left.discard(ci)
-        ys = list(cor_cells[ci])
-        cur = (V_X[ci], min(ys) if _travel(cur, (V_X[ci], min(ys))) <
-               _travel(cur, (V_X[ci], max(ys))) else max(ys))
-    (best_cost, route) = min((cost_for_order(o) for o in (cors, cors[::-1], greedy_order)),
-                             key=lambda t: t[0])
+        cur_x = V_X[ci]
+    order = min((cors, cors[::-1], greedy_order), key=order_cost)
 
-    # 展开为逐 bin 顺序(走廊内按扫向排 y, 同格多深度相邻)
+    def band_of(a):
+        return 0 if a <= 9 else (1 if a <= 18 else 2)
+
+    # 段的收尾目标端: 底/中段收"大号"(y高, 近H2), 顶段收"小号"(y低, 近H2)
+    BAND_END_BIG = {0: True, 1: True, 2: False}
+
     ordered: List[str] = []
     plan = []
-    for ci, pos in route:
-        ys = sorted(cor_cells[ci])
-        rev = pos[1] == ys[0]
-        direction = "↓" if rev else "↑"
-        plan.append(f"V{ci + 1}{direction}({len(cor_cells[ci])}格)")
-        for y in (ys[::-1] if rev else ys):
-            ordered.extend(sorted(cor_cells[ci][y]))
+    for ci in order:
+        segs = []
+        for band in (0, 1, 2):
+            racks = sorted(a for a in cor_cells[ci] if band_of(a) == band)
+            if not racks:
+                continue
+            n = len(racks)
+            end_big = BAND_END_BIG[band]
+            # 蛇形后最终停在: n奇=seed远端, n偶=seed近端 → 反推首垛方向
+            seed_big = end_big if n % 2 == 0 else (not end_big)
+            for i, a in enumerate(racks):
+                down = seed_big if i % 2 == 0 else (not seed_big)
+                for y in sorted(cor_cells[ci][a], reverse=down):
+                    ordered.extend(sorted(cor_cells[ci][a][y]))
+                segs.append(f"垛{a}{'↓' if down else '↑'}")
+        plan.append(f"V{ci + 1}[{'+'.join(segs)}]")
     ordered.extend(tail)
-    return ordered, f"{plan} 里程{best_cost:.0f}({len(bin_locations)}位)"
+    return ordered, f"{plan} H2进出({len(bin_locations)}位)"
