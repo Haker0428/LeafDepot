@@ -90,6 +90,8 @@ interface TaskMeta {
   modifiedBins: string[];
   taskDate: string;
   isValid: boolean;
+  startTime?: string;
+  endTime?: string;
 }
 
 export default function HistoryDetail() {
@@ -149,6 +151,8 @@ export default function HistoryDetail() {
             modifiedBins: data.data.modifiedBins || [],
             taskDate: rawDate,
             isValid: data.data.isValid !== undefined ? data.data.isValid : true,
+            startTime: data.data.startTime || "",
+            endTime: data.data.endTime || "",
           });
           // 默认选中第一个
           if (data.data.details?.length > 0) {
@@ -235,6 +239,20 @@ export default function HistoryDetail() {
     };
   }, []);
 
+  const formatHM = (v: string): string => {
+    const d = new Date(v);
+    return isNaN(d.getTime())
+      ? v
+      : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+  const formatTimeRange = (s: string, e: string): string => {
+    const ds = new Date(s), de = new Date(e);
+    const sameDay = !isNaN(ds.getTime()) && !isNaN(de.getTime()) &&
+      ds.toDateString() === de.toDateString();
+    return sameDay
+      ? `${formatHM(s)} ~ ${formatHM(e)}`
+      : `${formatHM(s)} ~ 次日${formatHM(e)}`;
+  };
   const formatDate = (dateStr: string) => {
     if (!dateStr) return "";
     // 兼容 YYYYMMDD 和 YYYY-MM-DD 两种格式
@@ -307,6 +325,9 @@ export default function HistoryDetail() {
                   <h2 className="text-3xl font-bold text-green-800 mb-2">{taskId}</h2>
                   <div className="flex flex-col gap-y-1 text-lg text-gray-600">
                     <span><i className="fa-solid fa-calendar mr-2 w-5"></i>{formatDate(taskMeta.taskDate)}</span>
+                    {taskMeta.startTime && taskMeta.endTime && (
+                      <span><i className="fa-regular fa-clock mr-2 w-5"></i>{formatTimeRange(taskMeta.startTime, taskMeta.endTime)}</span>
+                    )}
                     <span><i className="fa-solid fa-user mr-2 w-5"></i>{taskMeta.operator || "-"}</span>
                     {taskMeta.hasModified ? (
                       <span className="font-bold text-yellow-700">

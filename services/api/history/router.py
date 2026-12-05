@@ -393,6 +393,9 @@ async def get_history_tasks(
 
         tasks = []
         for meta in _TASK_INDEX_CACHE.values():
+            # (2026-12-05) 老缓存条目无起止时间: 重解析一次并回写缓存
+            if "startTime" not in meta:
+                meta = _get_task_meta(meta["taskId"]) or meta
             td = meta.get("taskDate")
             dispatch_time = None
             if td:
@@ -405,6 +408,8 @@ async def get_history_tasks(
             tasks.append({
                 "taskId": meta["taskId"],
                 "taskDate": td,
+                "startTime": meta.get("startTime"),
+                "endTime": meta.get("endTime"),
                 "fileName": meta.get("fileName", meta["taskId"] + ".xlsx"),
                 "isExpired": is_expired,
                 "filePath": meta.get("filePath", ""),
@@ -507,12 +512,15 @@ async def get_history_task_details(task_id: str):
             }
             details.append(detail)
 
+        # (2026-12-06) 详情页也带起止时间(索引meta, 老缓存缺键时重解析)
+        meta = _get_task_meta(task_id) or {}
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={"code": 200, "message": "获取历史任务详情成功",
                      "data": {"taskId": task_id, "details": details, "total": len(details),
                               "operator": operator, "hasModified": has_modified, "modifiedBins": modified_bins,
-                              "isValid": task_is_valid}}
+                              "isValid": task_is_valid,
+                              "startTime": meta.get("startTime"), "endTime": meta.get("endTime")}}
         )
 
     except HTTPException:

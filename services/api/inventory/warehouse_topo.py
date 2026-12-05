@@ -188,10 +188,22 @@ def sort_bins(bin_locations: List[str]) -> Tuple[List[str], str]:
             end_big = BAND_END_BIG[band]
             # 蛇形后最终停在: n奇=seed远端, n偶=seed近端 → 反推首垛方向
             seed_big = end_big if n % 2 == 0 else (not end_big)
+            last_layer = None  # 本垛内上一列的收扫层(跨垛必下叉, 不衔接)
             for i, a in enumerate(racks):
                 down = seed_big if i % 2 == 0 else (not seed_big)
                 for y in sorted(cor_cells[ci][a], reverse=down):
-                    ordered.extend(sorted(cor_cells[ci][a][y]))
+                    # (2026-12-05 客户反馈) 列内层序蛇形衔接: 起扫层贴近上一列
+                    # 收扫层——首列从最低层升, 后续列按贴近端选择升/降,
+                    # 跨列平移时层高对齐, 每垛只一次完整升叉/降叉
+                    bins_l = sorted(cor_cells[ci][a][y], key=lambda b: int(b.split("-")[2]))
+                    if last_layer is None:
+                        seq = bins_l
+                    else:
+                        lo = int(bins_l[0].split("-")[2])
+                        hi = int(bins_l[-1].split("-")[2])
+                        seq = bins_l[::-1] if abs(last_layer - hi) <= abs(last_layer - lo) else bins_l
+                    ordered.extend(seq)
+                    last_layer = int(seq[-1].split("-")[2])
                 segs.append(f"垛{a}{'↓' if down else '↑'}")
         plan.append(f"V{ci + 1}[{'+'.join(segs)}]")
     ordered.extend(tail)

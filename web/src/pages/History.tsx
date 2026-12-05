@@ -859,7 +859,13 @@ export default function History() {
                     <div className="flex-1 min-w-0 px-6 py-5 border-b md:border-b-0 md:border-r border-gray-200 overflow-hidden">
                       <h4 className="text-3xl font-bold text-green-800 mb-2 truncate" title={selectedTask.taskId}>{selectedTask.taskId}</h4>
                       <div className="flex flex-col gap-y-1 text-lg text-gray-600">
-                        <span><i className="fa-solid fa-calendar mr-2 w-5"></i>{formatDate(selectedTask.taskDate)}</span>
+                        <span><i className="fa-solid fa-calendar mr-2 w-5"></i>{formatDate(selectedTask.taskDate)}{" "}
+                    {selectedTask.startTime && selectedTask.endTime && (
+                      <span className="text-sm text-gray-400">
+                        <i className="fa-regular fa-clock mr-1"></i>
+                        {formatTime(selectedTask.startTime)} ~ {formatTime(selectedTask.endTime)}
+                      </span>
+                    )}</span>
                         <span><i className="fa-solid fa-user mr-2 w-5"></i>{taskMeta.operator || "-"}</span>
                         {taskMeta.hasModified ? (
                           <span className="font-bold text-yellow-700">
