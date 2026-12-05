@@ -251,6 +251,767 @@ async def get_dynamic_diff():
     }
 
 
+@router.post("/start-inventory")
+async def start_inventory(request: Request, background_tasks: BackgroundTasks):
+    """启动盘点任务，接收任务编号和储位名称列表"""
+    try:
+        data = await request.json()
+        task_no = data.get("taskNo") or _get_next_task_no()
+        bin_locations = data.get("binLocations", [])
+        is_sim = IS_SIM  # 使用配置文件中的值
+        inventory_items = data.get("inventoryItems", [])
+        # 重新盘点时使用独立的临时任务号，避免覆盖原任务状态
+        recount_task_id = data.get("recountTaskId")
+        storage_key = recount_task_id if recount_task_id else task_no
+
+        if not task_no or not bin_locations:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="任务编号和储位名称列表不能为空"
+            )
+
+        logger.info(f"启动盘点任务: {task_no}, 包含 {len(bin_locations)} 个储位, 模拟模式: {is_sim}, 存储键: {storage_key}")
+
+        # 启动防抖: 窗口内同(任务号,库位集合)的重复下发直接返回已有任务
+        dedup_key = (str(task_no), tuple(sorted(set(bin_locations))))
+        dedup_hit = _START_DEDUP.get(dedup_key)
+        if dedup_hit and time.time() - dedup_hit[0] < _START_DEDUP_SECONDS:
+            logger.warning(
+                f"[启动防抖] {_START_DEDUP_SECONDS}秒内重复启动 {task_no}, "
+                f"返回已有任务: {dedup_hit[1].get('actualTaskNo')}"
+            )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "code": 200,
+                    "message": f"任务已启动过，{_START_DEDUP_SECONDS}秒内请勿重复下发（防抖）",
+                    "data": {**dedup_hit[1], "deduplicated": True},
+                },
+            )
+
+        # 重新盘点的独立任务号不受"任务已在执行中"检查影响
+        if not recount_task_id:
+            # 已取消的任务，清除内存状态，允许重新下发
+            if task_no in inventory_tasks and inventory_tasks[task_no].status == "cancelled":
+                inventory_tasks.pop(task_no, None)
+                inventory_task_details.pop(task_no, None)
+                inventory_task_bins.pop(task_no, None)
+
+        # 保存原始盘点项信息（使用存储键）
+        # (2026-11-28) 下发时按本地 bins_data.xlsx(最新同步数据)重读系统数量/品规,
+        # 避免前端表格快照滞后导致差异核对用旧系统值
+        inventory_items, _refreshed = _refresh_items_from_local_bins(inventory_items)
+        if inventory_items:
+            logger.info(
+                f"[下发校准] 系统数量按最新同步数据重读: {_refreshed}/{len(inventory_items)} 条命中"
+            )
+        if storage_key not in inventory_task_details:
+            inventory_task_details[storage_key] = {}
+        inventory_task_details[storage_key]["inventoryItems"] = inventory_items
+
+        # 记录盘点任务启动
+        auth_token = request.headers.get("authToken")
+        logger.info(f"收到 authToken: {auth_token}")
+        user_info = await get_user_info_from_token(auth_token) if auth_token else {}
+        logger.info(f"获取到的 user_info: {user_info}")
+
+        # ===== 全局并发检查：不允许两个盘点任务同时运行 =====
+        # (2026-11-08) 重新盘点不再完全豁免: 有任务 running 时同样拦截——此前豁免导致
+        # 卡顿期重复点击生成连环 recount(HS2026110803 单日14个并发, RCS重复提交+网关负载雪崩);
+        # 保留 completed/partial 不拦截 recount(否则无法对已完成任务重盘), 普通任务维持原语义。
+        if not recount_task_id:
+            BLOCKED_STATUSES = {"running", "completed", "partial"}
+        else:
+            BLOCKED_STATUSES = {"running"}
+
+        # 检查1: 内存中的 inventory_tasks
+        for running_task_no, task_status in inventory_tasks.items():
+            if task_status.status in BLOCKED_STATUSES:
+                running_user_info = inventory_task_details.get(running_task_no, {}).get("userInfo", {})
+                operator_name = running_user_info.get("userName", "未知")
+                operator_id = running_user_info.get("userId", "")
+                start_time = task_status.start_time or ""
+                if task_status.status == "running":
+                    conflict_msg = (
+                        f"有其他盘点任务正在进行中（任务号: {running_task_no}，"
+                        f"操作人: {operator_name}{f'（{operator_id}）' if operator_id else ''}，"
+                        f"开始时间: {start_time}），请等待该任务结束后再下发新任务。"
+                    )
+                else:
+                    conflict_msg = (
+                        f"存在未确认的盘点任务（任务号: {running_task_no}，状态: {task_status.status}），"
+                        f"请先确认或取消该任务后再下发新任务。"
+                    )
+                logger.warning(f"[并发冲突] 用户 {user_info.get('userName','未知')} 试图下发任务 {task_no}，"
+                               f"但任务 {running_task_no} 状态为 {task_status.status}")
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={
+                        "code": 409,
+                        "message": conflict_msg,
+                        "data": {
+                            "runningTaskNo": running_task_no,
+                            "operatorName": operator_name,
+                            "operatorId": operator_id,
+                            "startTime": start_time,
+                        }
+                    }
+                )
+
+        # 检查2: task_state.json 中的未完成任务
+        task_state_data = load_task_state()
+        for task_no_check, task_info in task_state_data.items():
+            task_status = task_info.get("status", "")
+            if task_status in BLOCKED_STATUSES:
+                if task_status == "running":
+                    conflict_msg = (
+                        f"有其他盘点任务正在进行中（任务号: {task_no_check}），"
+                        f"请等待该任务结束后再下发新任务。"
+                    )
+                else:
+                    conflict_msg = (
+                        f"存在未确认的盘点任务（任务号: {task_no_check}，状态: {task_status}），"
+                        f"请先确认或取消该任务后再下发新任务。"
+                    )
+                logger.warning(f"[并发冲突] 用户 {user_info.get('userName','未知')} 试图下发任务 {task_no}，"
+                               f"但 task_state.json 中任务 {task_no_check} 状态为 {task_status}")
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={
+                        "code": 409,
+                        "message": conflict_msg,
+                        "data": {
+                            "runningTaskNo": task_no_check,
+                        }
+                    }
+                )
+
+        # 保存用户信息到任务详情，供后台任务使用
+        inventory_task_details[storage_key]["userInfo"] = user_info
+        # 同时记录原始任务号（用于合并保存）
+        inventory_task_details[storage_key]["originalTaskNo"] = task_no
+
+        log_operation(
+            operation_type="inventory",
+            action="启动盘点任务",
+            user_id=user_info.get("userId"),
+            user_name=user_info.get("userName"),
+            target=task_no,
+            status="running",
+            details={
+                "task_no": task_no,
+                "bin_locations": bin_locations,
+                "bin_count": len(bin_locations),
+                "is_sim": is_sim
+            }
+        )
+
+        # 广播任务运行事件，通知所有在线用户
+        asyncio.create_task(ws_manager.broadcast_task_event(
+            event="task_running",
+            task_no=task_no,
+            data={
+                "userId": user_info.get("userId", ""),
+                "userName": user_info.get("userName", ""),
+                "totalBins": len(bin_locations),
+                "startTime": datetime.now().isoformat(),
+            }
+        ))
+
+        # 在后台异步执行盘点任务
+        background_tasks.add_task(
+            execute_inventory_workflow,
+            task_no=storage_key,  # 使用存储键，避免与原任务冲突
+            bin_locations=bin_locations,
+            is_sim=is_sim
+        )
+
+        # 登记防抖(启动成功后): 窗口内同(任务号,库位集合)重复启动将直接返回本任务
+        _START_DEDUP[dedup_key] = (time.time(), {
+            "taskNo": task_no,
+            "actualTaskNo": storage_key,
+            "bin_locations": bin_locations,
+            "is_sim": is_sim,
+        })
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "code": 200,
+                "message": "盘点任务已启动",
+                "data": {
+                    "taskNo": task_no,
+                    "actualTaskNo": storage_key,  # 返回实际用于轮询的任务号
+                    "bin_locations": bin_locations,
+                    "is_sim": is_sim
+                }
+            }
+        )
+
+    except Exception as e:
+        logger.error(f"启动盘点任务失败: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"启动盘点任务失败: {str(e)}"
+        )
+
+
+@router.get("/progress")
+async def get_inventory_progress(taskNo: str):
+    """获取盘点任务进度"""
+    try:
+        if taskNo not in inventory_tasks:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={
+                    "code": 404,
+                    "message": "任务不存在",
+                    "data": None
+                }
+            )
+
+        task_status = inventory_tasks[taskNo]
+        bin_statuses = inventory_task_bins.get(taskNo, [])
+
+        # RCS END 收到后立即计数（rcs_completed），worker 检测完再追加（worker_completed）
+        # 取两者的较大值，前端在整个过程中都能看到实时进度
+        from services.api.shared.redis_queue import get_completed_count
+        rcs_done = get_completed_count(taskNo, "rcs_completed")
+        worker_done = get_completed_count(taskNo, "worker_completed")
+        completed_count = max(rcs_done, worker_done)
+        if completed_count == 0:
+            completed_count = sum(1 for bin in bin_statuses if bin.status == "completed")
+        progress_percentage = (completed_count / task_status.total_steps * 100) if task_status.total_steps > 0 else 0
+
+        progress_data = InventoryTaskProgress(
+            task_no=task_status.task_no,
+            status=task_status.status,
+            current_step=completed_count,
+            total_steps=task_status.total_steps,
+            progress_percentage=round(progress_percentage, 2),
+            bin_locations=bin_statuses,
+            start_time=task_status.start_time,
+            end_time=task_status.end_time
+        )
+
+        # 任务失败时附带错误类型，便于前端展示错误弹窗
+        response_data = progress_data.dict()
+        if task_status.status == "failed":
+            response_data["error_type"] = task_status.error_type or "other"
+            response_data["message"] = task_status.error_message or "任务失败"
+
+        # 返回 manifest（inventoryItems），便于前端 resume 时恢复取消按钮
+        task_details = inventory_task_details.get(taskNo, {})
+        if task_details.get("inventoryItems"):
+            response_data["inventoryItems"] = task_details["inventoryItems"]
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "code": 200,
+                "message": "获取进度成功",
+                "data": response_data
+            }
+        )
+    except Exception as e:
+        logger.error(f"获取任务进度失败: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"获取任务进度失败: {str(e)}"
+        )
+
+
+@router.get("/results")
+async def get_inventory_results(taskNo: str):
+    """获取盘点任务的完整结果"""
+    try:
+        if taskNo not in inventory_tasks:
+            # 内存中没有，可能是 gateway 重启后任务被清空，尝试从 Excel 文件恢复
+            xlsx_file = project_root / "output" / "history_data" / f"{taskNo}.xlsx"
+            if xlsx_file.exists():
+                try:
+                    import pandas as pd
+                    df = pd.read_excel(xlsx_file, sheet_name='盘点结果')
+                    inventory_results = []
+                    for _, row in df.iterrows():
+                        inventory_results.append({
+                            "binLocation": row.get("储位名称", ""),
+                            "actualQuantity": row.get("实际数量"),
+                            "actualSpec": row.get("实际品规", "未识别"),
+                            "photo3dPath": row.get("照片1路径", ""),
+                            "photoDepthPath": row.get("照片2路径", ""),
+                            "photoScan1Path": row.get("照片3路径", ""),
+                            "photoScan2Path": row.get("照片4路径", ""),
+                            "status": "成功" if row.get("有效状态") == "有效" else "异常",
+                            "specName": row.get("品规名称", ""),
+                            "systemQuantity": row.get("库存数量", 0),
+                            "difference": row.get("差异", 0),
+                        })
+                    return JSONResponse(
+                        status_code=status.HTTP_200_OK,
+                        content={
+                            "code": 200,
+                            "message": "从历史Excel恢复结果",
+                            "data": {
+                                "taskNo": taskNo,
+                                "status": "partial",
+                                "inventoryResults": inventory_results
+                            }
+                        }
+                    )
+                except Exception as ex:
+                    logger.warning(f"从Excel恢复结果失败: {ex}")
+            return JSONResponse(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    content={
+                        "code": 404,
+                        "message": "任务不存在",
+                        "data": None
+                    }
+                )
+
+        task_status = inventory_tasks[taskNo]
+
+        if task_status.status == "failed":
+            # 全部库位失败时，携带错误信息返回
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "code": 200,
+                    "message": task_status.error_message or "任务失败",
+                    "errorType": task_status.error_type or "other",
+                    "data": {
+                        "taskNo": taskNo,
+                        "status": task_status.status,
+                        "currentStep": task_status.current_step,
+                        "totalSteps": task_status.total_steps,
+                        "inventoryResults": []
+                    }
+                }
+            )
+
+        # completed 或 partial：返回已收集到的结果
+        inventory_results = []
+        if taskNo in inventory_task_details and "inventoryResults" in inventory_task_details[taskNo]:
+            inventory_results = inventory_task_details[taskNo]["inventoryResults"]
+
+        if task_status.status == "completed":
+            message = "获取盘点结果成功"
+        elif task_status.status == "partial":
+            message = "部分库位盘点完成"
+        elif task_status.status == "running":
+            message = "盘点进行中"
+        else:
+            message = "任务已结束"
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "code": 200,
+                "message": message,
+                "data": {
+                    "taskNo": taskNo,
+                    "status": task_status.status,
+                    "inventoryResults": inventory_results
+                }
+            }
+        )
+    except Exception as e:
+        logger.error(f"获取盘点结果失败: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"获取盘点结果失败: {str(e)}"
+        )
+
+
+@router.get("/image")
+async def get_inventory_image(
+    taskNo: str,
+    binLocation: str,
+    cameraType: str,
+    filename: str,
+    source: str = "output"
+):
+    """获取盘点任务中的图片"""
+    try:
+        if source == "capture_img":
+            image_path = project_root / "capture_img" / taskNo / binLocation / cameraType / filename
+        else:
+            image_path = project_root / "output" / taskNo / binLocation / cameraType / filename
+
+        if not image_path.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"图片不存在: {filename} (路径: {image_path})"
+            )
+
+        with open(image_path, "rb") as f:
+            image_data = f.read()
+
+        media_type = "image/jpeg"
+        if filename.endswith(".png"):
+            media_type = "image/png"
+        elif filename.endswith(".bmp"):
+            media_type = "image/bmp"
+
+        return Response(content=image_data, media_type=media_type)
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取图片失败: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"获取图片失败: {str(e)}"
+        )
+
+
+@router.get("/task-detail")
+async def get_task_detail(taskNo: str, binLocation: str):
+    """获取任务的详细信息"""
+    try:
+        storage = get_task_state_storage()
+        task_details = storage["details"]
+
+        if taskNo in task_details and binLocation in task_details[taskNo]:
+            detail = task_details[taskNo][binLocation]
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "code": 200,
+                    "message": "获取任务详情成功",
+                    "data": detail
+                }
+            )
+        else:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={
+                    "code": 404,
+                    "message": "任务详情不存在",
+                    "data": None
+                }
+            )
+
+    except Exception as e:
+        logger.error(f"获取任务详情失败: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"获取任务详情失败: {str(e)}"
+        )
+
+
+@router.post("/scan-and-recognize")
+async def scan_and_recognize(request: ScanAndRecognizeRequest = Body(...)):
+    """扫码+识别接口"""
+    try:
+        image_path = f"{request.taskNo}/{request.binLocation}/3d_camera/"
+        image_dir = project_root / "capture_img" / image_path
+
+        recognition_time = datetime.now().isoformat()
+        results = {
+            "taskNo": request.taskNo,
+            "binLocation": request.binLocation,
+            "recognition_time": recognition_time,
+            "detect_result": None,
+            "barcode_result": None,
+            "photos": []
+        }
+
+        # 查找照片
+        try:
+            photos = []
+            image_extensions = ['.jpg', '.jpeg', '.png', '.bmp']
+
+            if image_dir.exists():
+                for ext in image_extensions:
+                    for common_name in ['main', 'MAIN', 'raw', 'RAW', 'image', 'IMAGE']:
+                        main_file = image_dir / f"{common_name}{ext}"
+                        if main_file.exists():
+                            relative_path = f"{request.taskNo}/{request.binLocation}/3d_camera/{common_name.upper()}{ext}"
+                            photos.append(f"/{relative_path}")
+                            break
+                    if photos:
+                        break
+
+            results["photos"] = photos
+        except Exception as e:
+            logger.error(f"查找照片路径失败: {str(e)}")
+            results["photos"] = []
+
+        # Barcode 模块（处理 scan_camera_1 和 scan_camera_2）
+        detected_pile_id = request.pile_id
+        scan_dir_1 = image_dir.parent / "scan_camera_1"
+        scan_dir_2 = image_dir.parent / "scan_camera_2"
+        if ENABLE_BARCODE and BARCODE_MODULE_AVAILABLE and BarcodeRecognizer:
+            try:
+                recognizer = BarcodeRecognizer(code_type=request.code_type)
+                all_barcode_results = []
+                for scan_dir in [scan_dir_1, scan_dir_2]:
+                    if scan_dir.exists():
+                        barcode_results = recognizer.process_folder(input_dir=str(scan_dir))
+                        all_barcode_results.extend(barcode_results)
+                resolver = get_tobacco_case_resolver()
+
+                resolved_info = None
+                for br in all_barcode_results:
+                    # 从 recognizer 结果中提取真正的条码字符串
+                    raw = br.get('output')
+                    barcode_text = None
+                    if raw:
+                        try:
+                            data = json.loads(raw)
+                            for session in data.get('sessions', []):
+                                for bc in session.get('barcodes', []):
+                                    if bc.get('text'):
+                                        barcode_text = bc['text']
+                                        break
+                                if barcode_text:
+                                    break
+                        except Exception:
+                            pass
+                    if not barcode_text:
+                        barcode_text = br.get('text')
+                    if barcode_text:
+                        resolved_info = resolver.resolve(barcode_text)
+                        if resolved_info['success']:
+                            break
+
+                if resolved_info and resolved_info['success']:
+                    detected_pile_id = resolved_info['pile_id']
+                    results["barcode_result"] = {
+                        "image_path": str(scan_dir_1),
+                        "code_type": request.code_type,
+                        "six_digit_code": resolved_info['six_digit_code'],
+                        "stack_type_1": resolved_info['stack_type_1'],
+                        "product_name": resolved_info['product_name'],
+                        "tobacco_code": resolved_info['tobacco_code'],
+                        "mapped_pile_id": detected_pile_id,
+                        "total_images": len(all_barcode_results),
+                        "status": "success"
+                    }
+                else:
+                    results["barcode_result"] = {
+                        "image_path": str(scan_dir_1),
+                        "status": "no_match",
+                        "message": "条码识别成功但未匹配到烟箱信息"
+                    }
+            except Exception as e:
+                logger.error(f"Barcode模块识别失败: {str(e)}")
+                results["barcode_result"] = {"status": "failed", "error": str(e)}
+        else:
+            results["barcode_result"] = {"status": "disabled"}
+
+        # Detect 模块
+        if DETECT_MODULE_AVAILABLE and count_boxes:
+            try:
+                if not image_dir.exists() or not image_dir.is_dir():
+                    return JSONResponse(
+                        status_code=status.HTTP_200_OK,
+                        content={"code": 200, "message": "图片目录不存在", "data": results}
+                    )
+
+                image_files = []
+                image_extensions = ['.jpg', '.jpeg', '.png', '.bmp']
+                for name in ['main', 'raw', 'image']:
+                    for ext in image_extensions:
+                        common_file = image_dir / f"{name}{ext}"
+                        if common_file.exists():
+                            image_files.append(common_file)
+                            break
+                    if image_files:
+                        break
+
+                if not image_files:
+                    for ext in image_extensions:
+                        image_files.extend(list(image_dir.glob(f"*{ext}")))
+                        if image_files:
+                            break
+
+                if image_files:
+                    debug_output_dir = project_root / "debug" / request.taskNo / request.binLocation
+                    debug_output_dir.mkdir(parents=True, exist_ok=True)
+
+                    depth_path = image_dir / "depth.jpg"
+                    total_count = count_boxes(
+                        image_path=str(image_files[0]),
+                        pile_id=detected_pile_id,
+                        depth_image_path=str(depth_path) if depth_path.exists() else None,
+                        enable_debug=ENABLE_DEBUG,
+                        enable_visualization=ENABLE_VISUALIZATION,
+                        output_dir=str(debug_output_dir)
+                    )
+
+                    results["detect_result"] = {
+                        "image_path": str(image_files[0]),
+                        "pile_id": detected_pile_id,
+                        "total_count": total_count,
+                        "status": "success"
+                    }
+            except Exception as e:
+                logger.error(f"Detect模块识别失败: {str(e)}")
+                results["detect_result"] = {"status": "failed", "error": str(e)}
+
+        # 更新任务状态
+        storage = get_task_state_storage()
+        task_bins = storage["bins"]
+        task_details = storage["details"]
+
+        if request.taskNo in task_bins:
+            for bin_status in task_bins[request.taskNo]:
+                if bin_status.bin_location == request.binLocation:
+                    bin_status.detect_result = results["detect_result"]
+                    bin_status.barcode_result = results["barcode_result"]
+                    bin_status.recognition_time = recognition_time
+                    break
+
+        if request.taskNo not in task_details:
+            task_details[request.taskNo] = {}
+        if request.binLocation not in task_details[request.taskNo]:
+            task_details[request.taskNo][request.binLocation] = {}
+        task_details[request.taskNo][request.binLocation]["recognition"] = results
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"code": 200, "message": "扫码+识别执行完成", "data": results}
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"扫码+识别失败: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"扫码+识别失败: {str(e)}"
+        )
+
+
+@router.get("/recognition-result")
+async def get_recognition_result(taskNo: str, binLocation: str):
+    """读取识别结果接口"""
+    try:
+        storage = get_task_state_storage()
+        task_bins = storage["bins"]
+        task_details = storage["details"]
+
+        result_data = {
+            "taskNo": taskNo,
+            "binLocation": binLocation,
+            "detect_result": None,
+            "barcode_result": None,
+            "recognition_time": None
+        }
+
+        if taskNo in task_bins:
+            for bin_status in task_bins[taskNo]:
+                if bin_status.bin_location == binLocation:
+                    result_data["detect_result"] = bin_status.detect_result
+                    result_data["barcode_result"] = bin_status.barcode_result
+                    result_data["recognition_time"] = bin_status.recognition_time
+                    break
+
+        if not result_data["detect_result"] and taskNo in task_details:
+            if binLocation in task_details[taskNo]:
+                recognition_data = task_details[taskNo][binLocation].get("recognition")
+                if recognition_data:
+                    result_data["detect_result"] = recognition_data.get("detect_result")
+                    result_data["barcode_result"] = recognition_data.get("barcode_result")
+                    result_data["recognition_time"] = recognition_data.get("recognition_time")
+
+        if not result_data["detect_result"] and not result_data["barcode_result"]:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"code": 404, "message": "识别结果不存在", "data": None}
+            )
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"code": 200, "message": "获取识别结果成功", "data": result_data}
+        )
+
+    except Exception as e:
+        logger.error(f"获取识别结果失败: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"获取识别结果失败: {str(e)}"
+        )
+
+
+def _task_times_for_excel(task_no: str) -> Dict[str, str]:
+    """从内存任务状态取起止时间(供Excel列), 取不到返回空串由写入端回退"""
+    ts = inventory_tasks.get(task_no)
+    if ts is None:
+        return {"task_start": "", "task_end": ""}
+    return {"task_start": str(getattr(ts, "start_time", "") or ""),
+            "task_end": str(getattr(ts, "end_time", "") or "")}
+
+
+def _backfill_results_from_server(task_no: str, inventory_results: list) -> int:
+    """确认保存时补齐客户端行缺失的系统数据(specName/systemQuantity)。
+
+    (2026-12-03) HS2026120206 事故: A电脑下发、B电脑确认——任务清单(localStorage 的
+    currentTaskManifest)只存在下发电脑的浏览器里, B电脑组装的结果行只有实际侧数据,
+    /save-results 全量重建Excel把 品规名称/库存数量 全洗成 None/0。
+    系统侧数据一律以服务端为准: 先用下发时存的 inventoryItems(已经下发校准),
+    缺的再读 bins_data 兜底。返回补齐的行数。
+    """
+    if not inventory_results:
+        return 0
+    items_by_bin = {}
+    for it in (inventory_task_details.get(task_no) or {}).get("inventoryItems", []) or []:
+        loc = str(it.get("locationName", "")).strip()
+        if loc:
+            items_by_bin[loc] = it
+
+    bins_by_name = {}
+    try:
+        from openpyxl import load_workbook
+        bins_path = project_root / "services" / "sim" / "lms" / "bins_data.xlsx"
+        if bins_path.exists():
+            wb = load_workbook(bins_path, read_only=True)
+            ws = wb.active
+            headers = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+            idx = {h: i for i, h in enumerate(headers)}
+            if "储位名称" in idx:
+                qi, pi = idx.get("数量(万支)"), idx.get("品规名称")
+                for row in ws.iter_rows(min_row=2, values_only=True):
+                    if not any(row):
+                        continue
+                    name = row[idx["储位名称"]]
+                    if name:
+                        bins_by_name[str(name).strip()] = (
+                            row[qi] if qi is not None else None,
+                            row[pi] if pi is not None else None,
+                        )
+            wb.close()
+    except Exception as e:
+        logger.warning(f"[确认保存] bins_data 兜底读取失败: {e}")
+
+    fixed = 0
+    for r in inventory_results:
+        has_spec = bool(r.get("specName") or r.get("productName"))
+        has_qty = r.get("systemQuantity") is not None
+        if has_spec and has_qty:
+            continue
+        loc = str(r.get("binLocation", "")).strip()
+        item = items_by_bin.get(loc) or {}
+        bqty, bspec = bins_by_name.get(loc, (None, None))
+        if not has_spec:
+            spec = item.get("productName") or bspec
+            if spec:
+                r["specName"] = str(spec)
+        if not has_qty:
+            qty = item.get("systemQuantity")
+            if qty is None:
+                qty = bqty
+            if qty is not None:
+                r["systemQuantity"] = qty
+        fixed += 1
+    if fixed:
+        logger.info(f"[确认保存] {task_no}: {fixed}/{len(inventory_results)} 行系统数据由服务端补齐 "
+                    f"(inventoryItems={len(items_by_bin)}, bins_data={len(bins_by_name)})")
+    return fixed
+
+
 @router.post("/save-results")
 async def save_inventory_results(request: Request):
     """保存盘点结果并生成Excel文件"""
