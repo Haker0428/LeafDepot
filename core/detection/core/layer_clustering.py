@@ -30,6 +30,11 @@ def _adaptive_gap_threshold(avg_h: float, gap_ratio: float, total_box_count: int
         return avg_h * 0.85
     if pile_name == "3*10" and total_box_count <= 4:
         return avg_h * 0.85
+    if pile_name == "3*10":
+        # (2026-12-07) >4箱时 0.5→0.75: 顶层远/近箱共存(前排宽+后排窄条)的y中心距
+        # 可超0.5h被误劈, 0.8兜住同层混合(实测22-17-01等)
+        return avg_h * 0.75
+    return avg_h * gap_ratio
     return avg_h * gap_ratio
 
 

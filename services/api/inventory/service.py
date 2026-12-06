@@ -874,6 +874,24 @@ async def capture_images_with_scripts(task_no: str, bin_location: str) -> Dict[s
                 logger.warning(f"相机 10.16.82.180 不可达，等待重试...")
                 await asyncio.sleep(5)
 
+            # (2026-12-07) 相机发现类失败兜底: "find N mac" 多为ARP残留/IP冲突导致
+            # 相机SDK在同一网卡看到2个设备退出。重试前清空ARP缓存并留证。
+            if retry_count > 0:
+                _errs = " ".join(r.get("error", "") for r in camera_results.values())
+                if "mac" in _errs or "find" in _errs or not _errs:
+                    try:
+                        import subprocess as _sp
+                        _sp.run(["ip", "neigh", "flush", "all"], timeout=5,
+                                capture_output=True)
+                        _neigh = _sp.run(["ip", "neigh"], timeout=5,
+                                         capture_output=True, text=True).stdout
+                        cam_neigh = [l for l in _neigh.splitlines()
+                                     if "10.16.82.18" in l or "10.16.82.17" in l]
+                        logger.warning(
+                            f"[相机兜底] 疑似设备发现冲突, 已清ARP。相机段当前: {cam_neigh}")
+                    except Exception as _e:
+                        logger.warning(f"[相机兜底] ARP清理失败(不影响重试): {_e}")
+
             logger.info(f"开始抓图: {task_no}/{bin_location}, 第 {retry_count + 1} 次尝试，失败相机: {failed_cameras}")
 
             # 并行执行未成功相机的抓图脚本（三台相机独立 IP，无共享资源）
