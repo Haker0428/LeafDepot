@@ -855,12 +855,16 @@ async def capture_images_with_scripts(task_no: str, bin_location: str) -> Dict[s
             camera_results[cam_name] = {"success": False, "error": str(cam_err)}
             logger.warning(f"相机 {cam_name} 抓图异常: {cam_err}")
 
+    # (2026-12-08) 每台相机必须产出的文件(检测/条码分别依赖)
+    CAMERA_REQUIRED_FILES = ["main.jpg", "main.jpg", "main.jpg"]
+
     def _dir_has_image(i: int) -> bool:
-        """检查相机目录是否已有图片文件"""
+        """检查相机目录是否已有必需的图片文件(main.jpg)"""
         cam_dir = project_root / "capture_img" / task_no / bin_location / CAMERA_DIRS[i]
         if not cam_dir.exists():
             return False
-        return bool(list(cam_dir.glob("*.jpg")) + list(cam_dir.glob("*.png")))
+        required = cam_dir / CAMERA_REQUIRED_FILES[i]
+        return required.exists() and required.stat().st_size > 100
 
     while retry_count < max_retries:
         # 检查仍然失败的相机
@@ -907,17 +911,31 @@ async def capture_images_with_scripts(task_no: str, bin_location: str) -> Dict[s
                 await asyncio.sleep(0.25)
 
             # 检查各目录下的图片（无论之前是否成功都检查，确保状态正确）
+            # (2026-12-08) 修复静默失败: 此前脚本返回成功但目录空时, success不会被
+            # 覆盖为False(elif not success不命中), 导致"成功"但0张照片。改为:
+            # 以磁盘文件为准, 没文件就是失败(不管脚本怎么说), 触发重试。
             for i, cam_name in enumerate(CAMERA_NAMES):
                 cam_dir = project_root / "capture_img" / task_no / bin_location / CAMERA_DIRS[i]
+                required_file = cam_dir / CAMERA_REQUIRED_FILES[i]
                 if cam_dir.exists():
-                    image_files = list(cam_dir.glob("*.jpg")) + list(cam_dir.glob("*.png"))
+                    image_files = ([required_file] if required_file.exists() and required_file.stat().st_size > 100 else [])
                     if image_files:
                         camera_results[cam_name] = {"success": True, "image_count": len(image_files)}
                         logger.info(f"相机 {cam_name} 检测到图片文件 {len(image_files)} 张")
-                    elif not camera_results[cam_name].get("success"):
+                    else:
+                        prev = camera_results[cam_name].get("success")
                         camera_results[cam_name] = {"success": False, "error": "未生成图片文件"}
-                elif not camera_results[cam_name].get("success"):
+                        if prev:
+                            logger.warning(
+                                f"[静默失败] 相机 {cam_name}: 脚本返回成功但目录空! "
+                                f"覆盖为失败触发重试 (path={cam_dir})")
+                else:
+                    prev = camera_results[cam_name].get("success")
                     camera_results[cam_name] = {"success": False, "error": "目录不存在"}
+                    if prev:
+                        logger.warning(
+                            f"[静默失败] 相机 {cam_name}: 脚本返回成功但目录不存在! "
+                            f"覆盖为失败触发重试")
 
             # 判断是否全部成功
             any_success = any(r.get("success") for r in camera_results.values())
