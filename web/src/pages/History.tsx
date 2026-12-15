@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useAuth } from "../contexts/authContext";
 import { toast } from "sonner";
 import { GATEWAY_URL } from "../config/ip_address";
@@ -43,12 +43,110 @@ interface TaskMeta {
   isValid: boolean;
 }
 
+
+// ===== Lightbox 组件 =====
+function HistoryLightbox({ src, alt, onClose }: { src: string; alt: string; onClose: () => void }) {
+  const [scale, setScale] = useState(1);
+  const [pos, setPos] = useState({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+  const dragStart = useRef({ x: 0, y: 0 });
+
+  const reset = () => {
+    setScale(1);
+    setPos({ x: 0, y: 0 });
+  };
+
+  return (
+    <div
+      className="fixed inset-0 bg-black/85 z-[999] flex items-center justify-center"
+      onClick={onClose}
+      onWheel={(e) => {
+        e.preventDefault();
+        const delta = e.deltaY > 0 ? 0.9 : 1.1;
+        setScale((prev) => Math.min(8, Math.max(0.2, prev * delta)));
+      }}
+    >
+      <div
+        className="relative"
+        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => {
+          if (scale > 1) {
+            setDragging(true);
+            dragStart.current = { x: e.clientX - pos.x, y: e.clientY - pos.y };
+          }
+        }}
+        onMouseMove={(e) => {
+          if (dragging) {
+            setPos({ x: e.clientX - dragStart.current.x, y: e.clientY - dragStart.current.y });
+          }
+        }}
+        onMouseUp={() => setDragging(false)}
+        onMouseLeave={() => setDragging(false)}
+        onDoubleClick={reset}
+        style={{ cursor: scale > 1 ? (dragging ? "grabbing" : "grab") : "zoom-in" }}
+      >
+        <img
+          src={src}
+          alt={alt}
+          draggable={false}
+          style={{
+            transform: `translate(${pos.x}px, ${pos.y}px) scale(${scale})`,
+            transformOrigin: "center center",
+            transition: dragging ? "none" : "transform 0.15s ease-out",
+            maxWidth: "85vw",
+            maxHeight: "80vh",
+            objectFit: "contain",
+            borderRadius: "8px",
+            userSelect: "none",
+          }}
+        />
+        <div className="fixed top-4 right-4 flex gap-2 z-[1000]">
+          <button
+            onClick={(e) => { e.stopPropagation(); setScale((p) => Math.min(8, p * 1.3)); }}
+            className="w-11 h-11 rounded-full bg-white/90 text-gray-700 shadow-lg flex items-center justify-center text-lg hover:bg-white"
+            title="放大"
+          >
+            <i className="fa-solid fa-plus"></i>
+          </button>
+          <button
+            onClick={(e) => { e.stopPropagation(); setScale((p) => Math.max(0.2, p / 1.3)); }}
+            className="w-11 h-11 rounded-full bg-white/90 text-gray-700 shadow-lg flex items-center justify-center text-lg hover:bg-white"
+            title="缩小"
+          >
+            <i className="fa-solid fa-minus"></i>
+          </button>
+          <button
+            onClick={(e) => { e.stopPropagation(); reset(); }}
+            className="w-11 h-11 rounded-full bg-white/90 text-gray-700 shadow-lg flex items-center justify-center text-base hover:bg-white"
+            title="重置 (双击图片也可)"
+          >
+            <i className="fa-solid fa-rotate-left"></i>
+          </button>
+          <button
+            onClick={(e) => { e.stopPropagation(); onClose(); }}
+            className="w-11 h-11 rounded-full bg-white/90 text-gray-700 shadow-lg flex items-center justify-center text-lg hover:bg-white"
+            title="关闭"
+          >
+            <i className="fa-solid fa-xmark"></i>
+          </button>
+        </div>
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 text-white/70 text-xs bg-black/50 px-4 py-2 rounded-full">
+          滚轮缩放 · 拖拽平移 · 双击重置 · {Math.round(scale * 100)}%
+        </div>
+        <p className="text-center text-white/80 text-sm mt-3">{alt}</p>
+      </div>
+    </div>
+  );
+}
+
 export default function History() {
   const { userLevel, userName, authToken } = useAuth();
   const [tasks, setTasks] = useState<HistoryTask[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedTask, setSelectedTask] = useState<HistoryTask | null>(null);
   const [taskDetails, setTaskDetails] = useState<InventoryDetail[]>([]);
+  const [hLightboxSrc, setHLightboxSrc] = useState<string | null>(null);
+  const [hLightboxAlt, setHLightboxAlt] = useState<string>("");
   const [taskMeta, setTaskMeta] = useState<TaskMeta>({ operator: "", hasModified: false, modifiedBins: [], isValid: true });
   const today = new Date().toISOString().split("T")[0];
   const [startDate, setStartDate] = useState<string>("");
@@ -945,15 +1043,14 @@ export default function History() {
                           <th className="px-5 py-4 text-left font-medium">盘点品规</th>
                           <th className="px-5 py-4 text-center font-medium">系统数量</th>
                           <th className="px-5 py-4 text-center font-medium">盘点数量</th>
-                          <th className="px-5 py-4 text-center font-medium">修改类型</th>
+                          <th className="px-5 py-4 text-center font-medium">照片</th>
                         </tr>
                       </thead>
                       <tbody>
                         {taskDetails
                           .filter(d => d.差异 !== "一致" || d.修改记录 === "人工修改")
                           .map((detail, idx) => {
-                            const isManualModified = detail.修改记录 === "人工修改";
-                            return (
+                                                        return (
                               <tr key={idx} className="border-b border-gray-100 hover:bg-gray-50">
                                 <td className="px-5 py-4 font-medium text-gray-800">
                                   {detail.储位名称}
@@ -984,16 +1081,35 @@ export default function History() {
                                     {detail.实际数量}
                                   </span>
                                 </td>
-                                <td className="px-5 py-4 text-center">
-                                  {isManualModified ? (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-yellow-200 text-yellow-900 border border-yellow-400">
-                                      <i className="fa-solid fa-pen mr-1"></i>人工修改
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-orange-200 text-orange-900 border border-orange-400">
-                                      <i className="fa-solid fa-robot mr-1"></i>系统修改
-                                    </span>
-                                  )}
+                                <td className="px-5 py-3 text-center">
+                                  {(() => {
+                                    const p3d = detail.照片1路径;
+                                    if (!p3d || p3d.trim() === "") return <span className="text-gray-300 text-xs">无</span>;
+                                    const norm = p3d.startsWith("/") ? p3d.substring(1) : p3d;
+                                    const parts = norm.split("/");
+                                    if (parts.length < 4) return <span className="text-gray-300 text-xs">无</span>;
+                                    const url = `${GATEWAY_URL}/api/history/image?taskNo=${parts[0]}&binLocation=${parts[1]}&cameraType=${parts[2].toLowerCase()}&filename=${parts[3].split(".")[0]}&source=capture_img`;
+                                    return (
+                                      <img
+                                        src={url}
+                                        alt={`${detail.储位名称} 3D照片`}
+                                        className="w-16 h-12 object-cover rounded border border-gray-200 cursor-pointer hover:border-blue-400 hover:scale-105 transition-all inline-block"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setHLightboxSrc(url);
+                                          setHLightboxAlt(`${detail.储位名称} | ${detail.品规名称} → ${detail.实际品规} | 系统${detail.库存数量} 实盘${detail.实际数量}`);
+                                        }}
+                                        onError={(e) => {
+                                          const el = e.target as HTMLImageElement;
+                                          el.style.display = "none";
+                                          const span = document.createElement("span");
+                                          span.className = "text-gray-300 text-xs";
+                                          span.textContent = "缺失";
+                                          el.parentNode?.appendChild(span);
+                                        }}
+                                      />
+                                    );
+                                  })()}
                                 </td>
                               </tr>
                             );
@@ -1046,7 +1162,14 @@ export default function History() {
             </div>
           </div>
         </div> */}
-      </main>
+            {hLightboxSrc && (
+        <HistoryLightbox
+          src={hLightboxSrc}
+          alt={hLightboxAlt}
+          onClose={() => setHLightboxSrc(null)}
+        />
+      )}
+    </main>
 
       {/* 页脚 */}
       <footer className="bg-white py-6 border-t border-gray-200 relative z-10 mt-12">
