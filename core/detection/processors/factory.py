@@ -223,6 +223,10 @@ class StackProcessorFactory:
         # Step 3.5: 顶层劈裂去重——顶层内 x 对齐的箱删矮片（劈裂碎片与本体必落同层）
         layers = self._dedup_split_boxes(layers)
 
+        # Step 3.6: 顶层碎片去重——双重条件(矮+同深度)删扎带/箱顶碎片
+        self._last_pile_roi = pile_roi
+        layers = self._dedup_top_fragments(layers)
+
         # Step 4: 处理层（去误层、重新索引）
         layers = self._process_layers(layers)
 
@@ -568,6 +572,82 @@ class StackProcessorFactory:
             logger.info(f"[Detection] 顶层劈裂去重完成: 删{len(removed)}片, "
                         f"层箱数={[len(l.get('boxes', [])) for l in layers]}")
         return layers
+
+    def _dedup_top_fragments(self, layers: List[Dict]) -> List[Dict]:
+        """顶层碎片去重(2026-12-16): 双重条件删除小碎片。
+
+        ① 高度 < 30% 全pile中位箱高(小得离谱)
+        ② 深度落在顶层正常箱的深度范围内(同表面, ±1500mm 容差)
+        同时满足才删——后排只露一点但深度不同的真箱不误删;
+        扎带误检/箱顶边缘碎片(同表面同深度)会被删。
+        无深度图时不删(保守)。
+        """
+        if not layers or self.depth_image is None:
+            return layers
+        top_boxes = layers[0].get("boxes", [])
+        if len(top_boxes) < 2:
+            return layers
+
+        all_heights = [abs(b.get("roi", b)["y2"] - b.get("roi", b)["y1"])
+                       for layer in layers for b in layer.get("boxes", [])]
+        if not all_heights:
+            return layers
+        med_h = sorted(all_heights)[len(all_heights) // 2]
+
+        tiny_idx, normal_boxes = [], []
+        for i, b in enumerate(top_boxes):
+            h = abs(b.get("roi", b)["y2"] - b.get("roi", b)["y1"])
+            if h < med_h * 0.30:
+                tiny_idx.append((i, b))
+            else:
+                normal_boxes.append(b)
+        if not tiny_idx or not normal_boxes:
+            return layers
+
+        try:
+            from core.detection.depth import DepthProcessor
+            dp = DepthProcessor(enable_debug=False)
+            pile_roi = getattr(self, "_last_pile_roi", None) or {}
+            if not pile_roi.get("image_width"):
+                return layers
+
+            def _get_depth(b):
+                br = b.get("roi", b)
+                cx = (br["x1"] + br["x2"]) / 2.0
+                sample_y = br["y1"] + (br["y2"] - br["y1"]) / 3.0
+                cx_n = max(0.0, min(1.0, cx / pile_roi["image_width"]))
+                cy_n = max(0.0, min(1.0, sample_y / pile_roi["image_height"] - 0.03))
+                res = dp.extract_depth_at_position(self.depth_image, cx_n, cy_n)
+                if res.get("success") and 0 < res.get("value", 0) < 1e6:
+                    return res["value"]
+                return None
+
+            normal_depths = [d for d in (_get_depth(b) for b in normal_boxes) if d is not None]
+            if not normal_depths:
+                return layers
+            d_lo = min(normal_depths) - 1500
+            d_hi = max(normal_depths) + 1500
+
+            removed = set()
+            for i, b in tiny_idx:
+                dep = _get_depth(b)
+                if dep is not None and d_lo <= dep <= d_hi:
+                    br = b.get("roi", b)
+                    h = abs(br["y2"] - br["y1"])
+                    logger.info(
+                        f"[顶层碎片去重] 删 (cx={(br['x1']+br['x2'])/2:.0f} "
+                        f"{br['x2']-br['x1']:.0f}x{h:.0f} conf={b.get('conf', 0):.2f} "
+                        f"depth={dep:.0f} in [{d_lo:.0f},{d_hi:.0f}]) [中位高{med_h:.0f}]"
+                    )
+                    removed.add(i)
+            if removed:
+                layers[0]["boxes"] = [b for k, b in enumerate(top_boxes) if k not in removed]
+                logger.info(f"[顶层碎片去重] 删{len(removed)}片, 层箱数="
+                            f"{[len(l.get('boxes', [])) for l in layers]}")
+            return layers
+        except Exception as e:
+            logger.warning(f"[顶层碎片去重] 异常(跳过): {e}")
+            return layers
 
     def _prefilter_far_boxes(self, boxes: List[Dict], pile_roi: Dict[str, float]) -> List[Dict]:
         """分层聚类前的深度预过滤：删除深度>MAX_DEPTH 或采不出深度的 box。

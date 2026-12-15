@@ -19,10 +19,13 @@ class TobaccoCaseInfoResolver:
     烟草烟箱信息解析器
 
     功能：根据条码识别结果，查询烟箱信息并返回垛型编码和映射后的 pile_id
+    (2026-12-16) 加 mtime 缓存失效: 字典Excel改了不用重启worker/gateway,
+    下次resolve时检测到文件变化自动重读。
     """
 
     _instance = None
     _code_mapping = None
+    _excel_mtime = None
 
     def __new__(cls):
         """单例模式，避免重复加载Excel数据"""
@@ -34,6 +37,18 @@ class TobaccoCaseInfoResolver:
         """初始化：加载Excel数据"""
         if self._code_mapping is None:
             self._load_excel_data()
+
+    def _check_reload(self):
+        """检测Excel文件是否变化, 变了自动重读"""
+        import os
+        excel_path = project_root / "shared" / "data" / "烟箱信息汇总完整版.xlsx"
+        try:
+            mtime = os.stat(excel_path).st_mtime_ns
+            if self._excel_mtime is not None and mtime != self._excel_mtime:
+                logger.info(f"[字典热更新] 烟箱信息Excel已变化, 重新加载")
+                self._load_excel_data()
+        except OSError:
+            pass  # 文件暂时不可读, 下次再试
 
     def _load_excel_data(self):
         """加载烟箱信息Excel数据"""
@@ -59,6 +74,8 @@ class TobaccoCaseInfoResolver:
                         'stack_type_2': str(row.get('垛型_2', '')),
                     }
 
+            import os
+            self._excel_mtime = os.stat(excel_path).st_mtime_ns
             logger.info(f"成功加载 {len(self._code_mapping)} 条烟箱信息")
 
         except Exception as e:
@@ -87,6 +104,7 @@ class TobaccoCaseInfoResolver:
         return STACK_TYPE_TO_CODE.get(str(stack_type_str).strip(), -1)
 
     def resolve(self, barcode: str) -> Dict[str, Any]:
+        self._check_reload()  # 每次解析前检测文件变化
         """
         根据条码解析烟箱信息
 

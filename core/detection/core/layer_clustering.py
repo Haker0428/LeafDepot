@@ -27,7 +27,8 @@ def _adaptive_gap_threshold(avg_h: float, gap_ratio: float, total_box_count: int
     if total_box_count < 3:
         return avg_h * 2.0
     if pile_name == "4*7+2" and total_box_count <= 5:
-        return avg_h * 0.85
+        # (2026-12-16) 0.85→0.90: 23-15-02工况前后排同层gap达0.88h被误劈
+        return avg_h * 0.90
     if pile_name == "3*10" and total_box_count <= 4:
         return avg_h * 0.85
     if pile_name == "3*10":

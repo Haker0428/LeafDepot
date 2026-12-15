@@ -394,6 +394,7 @@ export default function HistoryDetail() {
                     <thead className="bg-gray-100 text-gray-600">
                       <tr>
                         <th className="px-5 py-4 text-left font-medium">库位号</th>
+                        <th className="px-5 py-4 text-center font-medium">照片</th>
                         <th className="px-5 py-4 text-left font-medium">系统品规</th>
                         <th className="px-5 py-4 text-left font-medium">盘点品规</th>
                         <th className="px-5 py-4 text-center font-medium">系统数量</th>
@@ -417,6 +418,35 @@ export default function HistoryDetail() {
                           >
                             <td className="px-5 py-4 font-medium text-gray-800">
                               {detail.储位名称}
+                            </td>
+                            <td className="px-5 py-3 text-center">
+                              {(() => {
+                                const p3d = detail.照片1路径;
+                                if (!p3d || p3d.trim() === "") return <span className="text-gray-300 text-xs">无</span>;
+                                const norm = p3d.startsWith("/") ? p3d.substring(1) : p3d;
+                                const parts = norm.split("/");
+                                if (parts.length < 4) return <span className="text-gray-300 text-xs">无</span>;
+                                const url = `${GATEWAY_URL}/api/history/image?taskNo=${parts[0]}&binLocation=${parts[1]}&cameraType=${parts[2].toLowerCase()}&filename=${parts[3].split(".")[0]}&source=capture_img`;
+                                return (
+                                  <img
+                                    src={url}
+                                    alt={detail.储位名称}
+                                    className="w-16 h-12 object-cover rounded border border-gray-200 cursor-pointer hover:border-blue-400 hover:scale-105 transition-all inline-block"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setLightboxSrc(url);
+                                      setLightboxAlt(`${detail.储位名称} 3D照片`);
+                                    }}
+                                    onError={(e) => {
+                                      (e.target as HTMLImageElement).style.display = "none";
+                                      const span = document.createElement("span");
+                                      span.className = "text-gray-300 text-xs";
+                                      span.textContent = "缺失";
+                                      (e.target as HTMLImageElement).parentNode?.appendChild(span);
+                                    }}
+                                  />
+                                );
+                              })()}
                             </td>
                             <td className="px-5 py-4 text-gray-600">
                               <div>{detail.品规名称}</div>
