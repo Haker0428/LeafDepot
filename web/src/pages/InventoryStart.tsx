@@ -510,7 +510,15 @@ export default function InventoryStart() {
           setTaskNoInput(actualTaskNo);
         }
       }
-    } catch {}
+    } catch {
+      // (2026-12-17) next-task-no失败时兜底生成, 不能让taskNo为空
+      if (!actualTaskNo) {
+        const now = new Date();
+        const d = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,"0")}${String(now.getDate()).padStart(2,"0")}`;
+        actualTaskNo = `HS${d}01`;
+        setTaskNoInput(actualTaskNo);
+      }
+    }
 
     // 2. 生成任务清单（使用正确的任务号）
     const manifest = createTaskMainfest(actualTaskNo);

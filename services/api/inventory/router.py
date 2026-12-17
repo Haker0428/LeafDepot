@@ -2,6 +2,7 @@
 盘点任务路由
 """
 import os
+import re
 import json
 import time
 import asyncio
@@ -257,6 +258,14 @@ async def start_inventory(request: Request, background_tasks: BackgroundTasks):
     try:
         data = await request.json()
         task_no = data.get("taskNo") or _get_next_task_no()
+        # (2026-12-17) 校验任务号格式: 必须HS+日期+序号, 否则重新生成
+        # (前端next-task-no失败时会fallback到Date.now()格式的uniqueTaskID)
+        if not re.match(r"^HS\d{10}$", str(task_no)):
+            if not data.get("recountTaskId"):  # 重盘点用独立编号, 不拦截
+                logger.warning(
+                    f"[任务号校验] 客户端传入非标准任务号 '{task_no}', 自动重新生成"
+                )
+                task_no = _get_next_task_no()
         bin_locations = data.get("binLocations", [])
         is_sim = IS_SIM  # 使用配置文件中的值
         inventory_items = data.get("inventoryItems", [])

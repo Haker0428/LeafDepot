@@ -387,9 +387,16 @@ async def get_history_tasks(
                 _save_task_index(_TASK_INDEX_CACHE)
 
         # 增量补充：目录中有但缓存中没有的文件
+        # (2026-12-17) 补完后写磁盘, 否则task_index.json永远停留在首次全量
+        # 重建的状态(bug: 此前只写内存, gateway重启后磁盘索引形同虚设,
+        # 每次都要重新逐个扫描Excel补充)
+        _added = False
         for xlsx_file in history_dir.glob("*.xlsx"):
             if xlsx_file.stem not in _TASK_INDEX_CACHE:
                 _get_task_meta(xlsx_file.stem)
+                _added = True
+        if _added:
+            _save_task_index(_TASK_INDEX_CACHE)
 
         tasks = []
         for meta in _TASK_INDEX_CACHE.values():
